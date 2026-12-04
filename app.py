@@ -1,9 +1,11 @@
+import json
 import math
 import os
 import tempfile
 import ezdxf
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 try:
     from shapely.affinity import translate
@@ -19,10 +21,10 @@ try:
 except ImportError:
     PLOTLY_AVAILABLE = False
 
-st.set_page_config(page_title="حصر الكميات الذكي (BOQ)", layout="wide")
+st.set_page_config(page_title="حصر الكميات الذكي (BOQ) — متعدد الأدوار", layout="wide")
 
 # ---------------------------------------------------------
-# تفعيل الاتجاه من اليمين إلى اليسار (RTL) وتنسيق الجداول
+# تفعيل الاتجاه من اليمين إلى اليسار (RTL) وتثبيت التبويبات وتنسيق الجداول
 # ---------------------------------------------------------
 st.markdown(
     """
@@ -41,6 +43,37 @@ st.markdown(
         }
         input[type="number"], input[type="text"], input[type="password"] {
             text-align: right !important;
+        }
+
+        /* تثبيت علامات التبويب بشكل دائم في أعلى الصفحة */
+        div[data-testid="stTabs"] div[role="tablist"],
+        div[data-baseweb="tab-list"] {
+            position: fixed !important;
+            top: 3.5rem !important;
+            right: 0 !important;
+            left: 0 !important;
+            width: 100vw !important;
+            z-index: 99999 !important;
+            background-color: #ffffff !important;
+            padding: 0.55rem 2.5rem 0.25rem 2.5rem !important;
+            border-bottom: 2px solid #cbd5e1 !important;
+            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08) !important;
+            overflow-x: auto !important;
+            flex-wrap: nowrap !important;
+        }
+
+        /* مسافة علوية حتى لا يغطي الشريط الثابت عنوان المشروع */
+        .block-container {
+            padding-top: 7rem !important;
+        }
+
+        .welcome-card {
+            background-color: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            padding: 1.5rem;
+            margin-bottom: 1rem;
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
         }
 
         .rtl-table-wrap {
@@ -114,10 +147,15 @@ st.markdown(
 
         @media (max-width: 768px) {
             .block-container {
-                padding-top: 1.1rem !important;
+                padding-top: 6.5rem !important;
                 padding-left: 0.75rem !important;
                 padding-right: 0.75rem !important;
                 padding-bottom: 2rem !important;
+            }
+            div[data-testid="stTabs"] div[role="tablist"],
+            div[data-baseweb="tab-list"] {
+                top: 3rem !important;
+                padding: 0.45rem 0.75rem 0.2rem 0.75rem !important;
             }
             h1 {
                 font-size: 1.4rem !important;
@@ -141,6 +179,94 @@ st.markdown(
 )
 
 
+def inject_fixed_tabs_and_scroll():
+    """يثبت شريط التبويبات بشكل مضمون ويصعد الصفحة للأعلى عند تبديل التبويب."""
+    components.html(
+        """
+        <script>
+            const doc = window.parent.document;
+
+            function enforceFixedTabs() {
+                const tabList = doc.querySelector('div[data-testid="stTabs"] div[role="tablist"]')
+                             || doc.querySelector('div[data-baseweb="tab-list"]');
+                if (tabList) {
+                    const header = doc.querySelector('header[data-testid="stHeader"]');
+                    const headerH = header ? header.getBoundingClientRect().height : 56;
+                    tabList.style.setProperty("position", "fixed", "important");
+                    tabList.style.setProperty("top", headerH + "px", "important");
+                    tabList.style.setProperty("left", "0", "important");
+                    tabList.style.setProperty("right", "0", "important");
+                    tabList.style.setProperty("width", "100vw", "important");
+                    tabList.style.setProperty("z-index", "99999", "important");
+                    tabList.style.setProperty("background-color", "#ffffff", "important");
+                }
+
+                const tabButtons = doc.querySelectorAll('button[role="tab"], button[data-baseweb="tab"]');
+                tabButtons.forEach(btn => {
+                    if (!btn.dataset.scrollBound) {
+                        btn.dataset.scrollBound = "true";
+                        btn.addEventListener("click", () => {
+                            const containers = [
+                                doc.querySelector('section[data-testid="stMain"]'),
+                                doc.querySelector('div[data-testid="stAppViewContainer"]'),
+                                doc.documentElement,
+                                doc.body
+                            ];
+                            containers.forEach(el => {
+                                if (el && typeof el.scrollTo === "function") {
+                                    el.scrollTo({ top: 0, behavior: "smooth" });
+                                }
+                            });
+                            window.parent.scrollTo({ top: 0, behavior: "smooth" });
+                        });
+                    }
+                });
+            }
+
+            enforceFixedTabs();
+            setTimeout(enforceFixedTabs, 300);
+            setTimeout(enforceFixedTabs, 1000);
+        </script>
+        """,
+        height=0,
+    )
+
+
+# ---------------------------------------------------------
+# الثوابت والدوال المساعدة
+# ---------------------------------------------------------
+INSUNITS_MAP = {
+    0: ("غير محددة في الملف (Unitless)", 1.0),
+    1: ("بوصة (Inches -> m)", 0.0254),
+    2: ("قدم (Feet -> m)", 0.3048),
+    3: ("ميل (Miles -> m)", 1609.344),
+    4: ("ملليمتر (mm -> m)", 0.001),
+    5: ("سنتيمتر (cm -> m)", 0.01),
+    6: ("متر (m -> m)", 1.0),
+    7: ("كيلومتر (km -> m)", 1000.0),
+}
+
+CEMENT_UNIT_OPTIONS = ["شوال (50 كجم)", "طن (1000 كجم)"]
+CEMENT_DENSITY_KG_PER_M3 = 1440.0
+PX_PER_METER_AT_1_1 = 3779.527559
+
+DEFAULT_FLOOR_NAMES = [
+    "الدور الأرضي",
+    "الدور الأول",
+    "الدور الثاني",
+    "الدور الثالث",
+    "الدور الرابع",
+    "الدور الخامس",
+    "الملحق العلوي",
+]
+
+
+def default_floor_name(idx: int) -> str:
+    if idx < len(DEFAULT_FLOOR_NAMES):
+        return DEFAULT_FLOOR_NAMES[idx]
+    return f"الدور {idx + 1}"
+
+
 def render_rtl_table(df: pd.DataFrame, highlight_last_row: bool = False):
     display_df = df.copy()
     for col in display_df.columns:
@@ -154,140 +280,23 @@ def render_rtl_table(df: pd.DataFrame, highlight_last_row: bool = False):
     st.markdown(f'<div class="rtl-table-wrap">{html_table}</div>', unsafe_allow_html=True)
 
 
-st.title("أداة حصر الكميات الذكي (BOQ) — التوليد التلقائي من السنترلاين")
-
-mode = st.radio(
-    "اختر طريقة إدخال المخطط / البيانات:",
-    options=[
-        "الخيار 1: قراءة ملف CAD (DXF) مجاناً (مُفعّل)",
-        "الخيار 2: رفع جدول بيانات (CSV / Excel) — قيد التجهيز",
-        "الخيار 3: قراءة مخطط (صورة / PDF) — قيد التجهيز",
-    ],
-    index=0,
-)
-
-st.divider()
-
-# ---------------------------------------------------------
-# معطيات الارتفاع والخصومات للجدار والمبنى الخارجي
-# ---------------------------------------------------------
-st.subheader("معطيات الارتفاع وسماكة الجدار")
-h1, h2, h3, h4, h5, h6 = st.columns(6)
-with h1:
-    floor_to_floor_height = st.number_input(
-        "الارتفاع الكلي (م)", min_value=0.5, value=3.20, step=0.05, format="%.2f"
-    )
-with h2:
-    slab_top_deduction = st.number_input(
-        "خصم البلاطة العلوي (م)", min_value=0.0, value=0.20, step=0.02, format="%.2f"
-    )
-with h3:
-    bottom_finish_deduction = st.number_input(
-        "خصم التشطيب السفلي (م)", min_value=0.0, value=0.10, step=0.02, format="%.2f"
-    )
-with h4:
-    net_wall_height = max(0.0, floor_to_floor_height - slab_top_deduction - bottom_finish_deduction)
-    st.metric("الارتفاع الصافي (م)", f"{net_wall_height:.2f} م")
-with h5:
-    ext_building_height = st.number_input(
-        "الارتفاع الخارجي (م)", min_value=0.1, value=3.20, step=0.05, format="%.2f"
-    )
-with h6:
-    wall_thickness = st.number_input(
-        "سماكة الجدار / الطوب (م)", min_value=0.05, value=0.20, step=0.05, format="%.2f"
-    )
-
-st.subheader("معطيات الطوب / البلوك والهدر")
-b1, b2, b3 = st.columns(3)
-with b1:
-    block_length = st.number_input("طول الطوبة / البلوكة (م)", min_value=0.05, value=0.40, step=0.05, format="%.2f")
-with b2:
-    block_height = st.number_input("ارتفاع الطوبة / البلوكة (م)", min_value=0.05, value=0.20, step=0.05, format="%.2f")
-with b3:
-    waste_percent = st.number_input("نسبة هدر الطوب (%)", min_value=0.0, value=10.0, step=1.0)
-
-st.divider()
-
-# ---------------------------------------------------------
-# معطيات اللياسة الداخلية والخارجية + المواد (أسمنت ورمل)
-# ---------------------------------------------------------
-st.subheader("معطيات اللياسة الداخلية والخارجية (منفصلة)")
-pl1, pl2, pl3, pl4 = st.columns(4)
-with pl1:
-    int_plaster_thickness = st.number_input(
-        "سمك اللياسة الداخلية (م)", min_value=0.001, value=0.015, step=0.001, format="%.3f"
-    )
-with pl2:
-    ext_plaster_thickness = st.number_input(
-        "سمك اللياسة الخارجية (م)", min_value=0.001, value=0.020, step=0.001, format="%.3f"
-    )
-with pl3:
-    sand_ratio = st.number_input(
-        "نسبة الرمل في الخلطة (1 أسمنت : X رمل)", min_value=0.5, value=4.0, step=0.5, format="%.1f"
-    )
-with pl4:
-    cement_unit = st.selectbox(
-        "وحدة حساب الأسمنت:",
-        options=["شوال (50 كجم)", "طن (1000 كجم)"],
-        index=0,
-    )
-
-pl5, pl6, pl7 = st.columns(3)
-with pl5:
-    int_plaster_waste_pct = st.number_input("هدر لياسة داخلية (%)", min_value=0.0, value=10.0, step=1.0)
-with pl6:
-    ext_plaster_waste_pct = st.number_input("هدر لياسة خارجية (%)", min_value=0.0, value=10.0, step=1.0)
-with pl7:
-    dry_mortar_factor = st.number_input(
-        "معامل تحويل المونة الجافة", min_value=1.0, value=1.25, step=0.05, format="%.2f",
-        help="معامل هندسي لتعويض انكماش المونة عند الخلط بالماء (عادة 1.25 إلى 1.33، ضعه 1.00 لتجاهله)."
-    )
-
-# ---------------------------------------------------------
-# معطيات الدهانات الداخلية والخارجية (منفصلة)
-# ---------------------------------------------------------
-st.subheader("معطيات الدهانات الداخلية والخارجية (منفصلة)")
-pa1, pa2, pa3 = st.columns(3)
-with pa1:
-    int_paint_cov = st.number_input(
-        "معدل فرد الدهان الداخلي (م² / لتر)", min_value=0.5, value=10.0, step=0.5, format="%.1f"
-    )
-with pa2:
-    int_paint_coats = st.number_input("عدد أوجه الدهان الداخلي", min_value=1, value=2, step=1)
-with pa3:
-    int_paint_waste = st.number_input("نسبة هدر الدهان الداخلي (%)", min_value=0.0, value=5.0, step=1.0)
-
-pa4, pa5, pa6 = st.columns(3)
-with pa4:
-    ext_paint_cov = st.number_input(
-        "معدل فرد الدهان الخارجي (م² / لتر)", min_value=0.5, value=8.0, step=0.5, format="%.1f"
-    )
-with pa5:
-    ext_paint_coats = st.number_input("عدد أوجه الدهان الخارجي", min_value=1, value=2, step=1)
-with pa6:
-    ext_paint_waste = st.number_input("نسبة هدر الدهان الخارجي (%)", min_value=0.0, value=10.0, step=1.0)
-
-st.divider()
-
-INSUNITS_MAP = {
-    0: ("غير محددة في الملف (Unitless)", 1.0),
-    1: ("بوصة (Inches -> m)", 0.0254),
-    2: ("قدم (Feet -> m)", 0.3048),
-    3: ("ميل (Miles -> m)", 1609.344),
-    4: ("ملليمتر (mm -> m)", 0.001),
-    5: ("سنتيمتر (cm -> m)", 0.01),
-    6: ("متر (m -> m)", 1.0),
-    7: ("كيلومتر (km -> m)", 1000.0),
-}
-
-CEMENT_DENSITY_KG_PER_M3 = 1440.0
-PX_PER_METER_AT_1_1 = 3779.527559  # 96 DPI: 1 inch = 2.54 cm = 96 px
-
-
 def round_up_if_fraction(val: float) -> int:
     if val <= 0:
         return 0
     return int(math.ceil(val - 1e-12))
+
+
+def build_rounded_table(stages_df: pd.DataFrame) -> pd.DataFrame:
+    rounded_df = stages_df.copy()
+    numeric_cols = [
+        col for col in stages_df.columns
+        if col not in ("البند", "النوع") and pd.api.types.is_numeric_dtype(stages_df[col])
+    ]
+    for col in numeric_cols:
+        rounded_df[f"{col} [مقرب لأعلى]"] = (
+            pd.to_numeric(rounded_df[col], errors="coerce").fillna(0.0).apply(round_up_if_fraction).astype(int)
+        )
+    return rounded_df
 
 
 def get_dimension_value(ent) -> float:
@@ -426,29 +435,53 @@ def parse_dxf_bytes(file_bytes: bytes) -> dict:
                 pass
 
 
-def generate_walls_from_centerline(
-    layer_stats: dict, selected_layers: list[str], unit_scale: float, thickness_m: float
-):
-    lines = []
-    for lname in selected_layers:
-        info = layer_stats.get(lname, {})
-        for seg in info.get("segments", []):
-            scaled_pts = [(x * unit_scale, y * unit_scale) for x, y in seg]
-            if len(scaled_pts) >= 2:
-                lines.append(LineString(scaled_pts))
+def generate_walls_from_types(layer_stats: dict, wall_types: list[dict], unit_scale: float):
+    """يولّد الجدران من عدة أنواع بسماكات مختلفة ويدمجها هندسياً لحساب المحيط الداخلي والخارجي."""
+    all_lines = []
+    all_polys = []
+    per_type_results = []
 
-    if not lines:
-        return 0.0, 0.0, 0.0, None, None
+    for wt in wall_types:
+        lines = []
+        for lname in wt["layers"]:
+            info = layer_stats.get(lname, {})
+            for seg in info.get("segments", []):
+                scaled_pts = [(x * unit_scale, y * unit_scale) for x, y in seg]
+                if len(scaled_pts) >= 2:
+                    lines.append(LineString(scaled_pts))
 
-    merged_centerlines = unary_union(lines)
-    centerline_len = round(float(merged_centerlines.length), 2)
+        if lines:
+            merged_t = unary_union(lines)
+            t_len = round(float(merged_t.length), 2)
+            half_t = max(float(wt["thickness"]) / 2.0, 0.001)
+            poly_t = merged_t.buffer(half_t, join_style=2, cap_style=2)
+            all_lines.extend(lines)
+            all_polys.append(poly_t)
+            per_type_results.append(
+                {
+                    "name": wt["name"],
+                    "thickness": float(wt["thickness"]),
+                    "length_m": t_len,
+                }
+            )
+        else:
+            per_type_results.append(
+                {
+                    "name": wt["name"],
+                    "thickness": float(wt["thickness"]),
+                    "length_m": 0.0,
+                }
+            )
 
-    half_t = max(thickness_m / 2.0, 0.001)
-    wall_geom = merged_centerlines.buffer(half_t, join_style=2, cap_style=2)
+    if not all_lines:
+        return 0.0, 0.0, 0.0, None, None, per_type_results
+
+    merged_centerlines = unary_union(all_lines)
+    total_cl_len = round(float(merged_centerlines.length), 2)
+    wall_geom = unary_union(all_polys)
 
     ext_len = 0.0
     int_len = 0.0
-
     if isinstance(wall_geom, Polygon):
         ext_len = float(wall_geom.exterior.length)
         int_len = sum(float(interior.length) for interior in wall_geom.interiors)
@@ -457,7 +490,7 @@ def generate_walls_from_centerline(
             ext_len += float(poly.exterior.length)
             int_len += sum(float(interior.length) for interior in poly.interiors)
 
-    return centerline_len, round(int_len, 2), round(ext_len, 2), merged_centerlines, wall_geom
+    return total_cl_len, round(int_len, 2), round(ext_len, 2), merged_centerlines, wall_geom, per_type_results
 
 
 def build_opening_rectangles(
@@ -467,7 +500,6 @@ def build_opening_rectangles(
     thickness_m: float,
     merged_centerlines=None,
 ) -> list[Polygon]:
-    """يحوّل خطوط الدايمنشن إلى مستطيلات بالعرض الفعلي للباب/الشباك وبسماكة الجدار، متمركزة على السنترلاين."""
     rects = []
     half_t = max(thickness_m / 2.0, 0.001)
     for lname in layers:
@@ -484,13 +516,11 @@ def build_opening_rectangles(
             if seg_len < 1e-9 or exact_w <= 0:
                 continue
 
-            # ضبط طول الخط ليكون مساوياً تماماً لعرض الباب/الشباك المقاس
             ux, uy = dx / seg_len, dy / seg_len
             mx, my = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
             half_w = exact_w / 2.0
             line = LineString([(mx - ux * half_w, my - uy * half_w), (mx + ux * half_w, my + uy * half_w)])
 
-            # إسقاط منتصف الفتحة على أقرب نقطة في السنترلاين لتوسيط الهاتش
             if merged_centerlines is not None and not merged_centerlines.is_empty:
                 mid = line.interpolate(0.5, normalized=True)
                 _, snap_pt = nearest_points(mid, merged_centerlines)
@@ -541,9 +571,9 @@ def build_walls_preview_figure(
     window_rects: list[Polygon] | None = None,
     wall_thickness_m: float = 0.20,
     scale_denom: int | None = None,
+    floor_title: str = "",
 ):
     fig = go.Figure()
-
     ext_x, ext_y = [], []
     int_x, int_y = [], []
     cl_x, cl_y = [], []
@@ -558,7 +588,6 @@ def build_walls_preview_figure(
         x, y = poly.exterior.xy
         ext_x.extend(list(x) + [None])
         ext_y.extend(list(y) + [None])
-
         for interior in poly.interiors:
             ix, iy = interior.xy
             int_x.extend(list(ix) + [None])
@@ -577,67 +606,24 @@ def build_walls_preview_figure(
         collect_lines(merged_centerlines)
 
     if ext_x:
-        fig.add_trace(
-            go.Scatter(
-                x=ext_x,
-                y=ext_y,
-                mode="lines",
-                name="الجدار الخارجي (أحمر)",
-                line=dict(color="#E63946", width=3),
-            )
-        )
-
+        fig.add_trace(go.Scatter(x=ext_x, y=ext_y, mode="lines", name="الجدار الخارجي (أحمر)", line=dict(color="#E63946", width=3)))
     if int_x:
-        fig.add_trace(
-            go.Scatter(
-                x=int_x,
-                y=int_y,
-                mode="lines",
-                name="الجدار الداخلي (بنفسجي)",
-                line=dict(color="#6D28D9", width=3),
-            )
-        )
-
+        fig.add_trace(go.Scatter(x=int_x, y=int_y, mode="lines", name="الجدار الداخلي (بنفسجي)", line=dict(color="#6D28D9", width=3)))
     if cl_x:
-        fig.add_trace(
-            go.Scatter(
-                x=cl_x,
-                y=cl_y,
-                mode="lines",
-                name="السنترلاين / الطوب (أخضر متقطع)",
-                line=dict(color="#2A9D8F", width=2, dash="dash"),
-            )
-        )
+        fig.add_trace(go.Scatter(x=cl_x, y=cl_y, mode="lines", name="السنترلاين / الطوب (أخضر متقطع)", line=dict(color="#2A9D8F", width=2, dash="dash")))
 
     hatch_spacing = max(wall_thickness_m * 0.40, 0.06)
 
     if door_rects:
         dx, dy = extract_hatch_xy(door_rects, spacing=hatch_spacing)
-        fig.add_trace(
-            go.Scatter(
-                x=dx,
-                y=dy,
-                mode="lines",
-                name="الأبواب المخصومة (تهشير أسود 45°)",
-                line=dict(color="#000000", width=2),
-            )
-        )
-
+        fig.add_trace(go.Scatter(x=dx, y=dy, mode="lines", name="الأبواب المخصومة (تهشير أسود 45°)", line=dict(color="#000000", width=2)))
     if window_rects:
         wx, wy = extract_hatch_xy(window_rects, spacing=hatch_spacing)
-        fig.add_trace(
-            go.Scatter(
-                x=wx,
-                y=wy,
-                mode="lines",
-                name="الشبابيك المخصومة (تهشير أزرق 45°)",
-                line=dict(color="#0066FF", width=2),
-            )
-        )
+        fig.add_trace(go.Scatter(x=wx, y=wy, mode="lines", name="الشبابيك المخصومة (تهشير أزرق 45°)", line=dict(color="#0066FF", width=2)))
 
     scale_title = f"مقياس الرسم 1:{scale_denom}" if scale_denom else "مقياس تلقائي"
     layout_kwargs = dict(
-        title=f"معاينة المخطط ({scale_title}) — الجدران المولّدة ومواقع الأبواب والشبابيك",
+        title=f"معاينة {floor_title} ({scale_title})",
         xaxis_title="المحور X (م)",
         yaxis_title="المحور Y (م)",
         yaxis=dict(scaleanchor="x", scaleratio=1, dtick=0.5 if (scale_denom and scale_denom <= 25) else 1.0),
@@ -662,21 +648,15 @@ def build_walls_preview_figure(
         pad_m = 0.5
         span_x = max((maxx - minx) + 2.0 * pad_m, 1.0)
         span_y = max((maxy - miny) + 2.0 * pad_m, 1.0)
-
         px_per_m = PX_PER_METER_AT_1_1 / float(scale_denom)
         plot_w = int(round(span_x * px_per_m))
         plot_h = int(round(span_y * px_per_m))
-
-        # ضمان حدود معقولة للعرض والارتفاع مع الحفاظ على التناسب
-        fig_w = max(460, min(plot_w + 285, 2200))
-        fig_h = max(360, min(plot_h + 115, 1800))
-
-        layout_kwargs["width"] = fig_w
-        layout_kwargs["height"] = fig_h
+        layout_kwargs["width"] = max(460, min(plot_w + 285, 2200))
+        layout_kwargs["height"] = max(360, min(plot_h + 115, 1800))
         layout_kwargs["xaxis"]["range"] = [minx - pad_m, maxx + pad_m]
         layout_kwargs["yaxis"]["range"] = [miny - pad_m, maxy + pad_m]
     else:
-        layout_kwargs["height"] = 540
+        layout_kwargs["height"] = 520
 
     fig.update_layout(**layout_kwargs)
     return fig
@@ -691,7 +671,6 @@ def calc_opening_from_dim_layers(
         info = layer_stats.get(l, {})
         total_raw += info.get("dim_sum_raw", 0.0)
         total_cnt += info.get("dim_count", 0)
-
     total_width_m = round(total_raw * unit_scale, 2)
     deduction_m2 = round(total_width_m * height_m, 2)
     return total_width_m, deduction_m2, total_cnt
@@ -805,65 +784,229 @@ def calculate_boq(
     return out
 
 
-def build_rounded_table(stages_df: pd.DataFrame) -> pd.DataFrame:
-    rounded_df = stages_df.copy()
-    numeric_cols = [
-        col for col in stages_df.columns
-        if col not in ("البند", "النوع") and pd.api.types.is_numeric_dtype(stages_df[col])
-    ]
-    for col in numeric_cols:
-        rounded_df[f"{col} [مقرب لأعلى]"] = (
-            pd.to_numeric(rounded_df[col], errors="coerce").fillna(0.0).apply(round_up_if_fraction).astype(int)
-        )
-    return rounded_df
-
-
-def build_materials_summary_table(result_df: pd.DataFrame, cement_unit_choice: str) -> pd.DataFrame:
+def extract_floor_totals(result_df: pd.DataFrame, cement_unit_choice: str) -> dict:
     unit_tag = "شوال" if cement_unit_choice.startswith("شوال") else "طن"
+    return {
+        "bricks": round(float(result_df["عدد الطوب النهائي (مع الهدر)"].sum()), 2),
+        "cement": round(
+            float(
+                result_df[f"أسمنت لياسة داخلية ({unit_tag})"].sum()
+                + result_df[f"أسمنت لياسة خارجية ({unit_tag})"].sum()
+            ),
+            3,
+        ),
+        "sand": round(
+            float(
+                result_df["رمل لياسة داخلية (م³)"].sum()
+                + result_df["رمل لياسة خارجية (م³)"].sum()
+            ),
+            3,
+        ),
+        "int_paint": round(float(result_df["دهان داخلي (لتر)"].sum()), 2),
+        "ext_paint": round(float(result_df["دهان خارجي (لتر)"].sum()), 2),
+        "int_plaster_m2": round(float(result_df["لياسة داخلية (م²)"].sum()), 2),
+        "ext_plaster_m2": round(float(result_df["لياسة خارجية (م²)"].sum()), 2),
+    }
 
-    total_bricks = float(result_df["عدد الطوب النهائي (مع الهدر)"].sum())
-    total_cement = float(
-        result_df[f"أسمنت لياسة داخلية ({unit_tag})"].sum()
-        + result_df[f"أسمنت لياسة خارجية ({unit_tag})"].sum()
-    )
-    total_sand = float(
-        result_df["رمل لياسة داخلية (م³)"].sum()
-        + result_df["رمل لياسة خارجية (م³)"].sum()
-    )
-    total_int_paint = float(result_df["دهان داخلي (لتر)"].sum())
-    total_ext_paint = float(result_df["دهان خارجي (لتر)"].sum())
 
+def totals_to_materials_df(totals: dict, cement_unit_choice: str) -> pd.DataFrame:
+    unit_tag = "شوال" if cement_unit_choice.startswith("شوال") else "طن"
     rows = [
-        {"البند": "الطوب", "العدد": round(total_bricks, 2), "الوحدة": "بلوك / طوبة"},
-        {"البند": "الأسمنت", "العدد": round(total_cement, 2), "الوحدة": unit_tag},
-        {"البند": "الرمل", "العدد": round(total_sand, 3), "الوحدة": "م³"},
-        {"البند": "الدهان الداخلي", "العدد": round(total_int_paint, 2), "الوحدة": "لتر"},
-        {"البند": "الدهان الخارجي", "العدد": round(total_ext_paint, 2), "الوحدة": "لتر"},
+        {"البند": "الطوب", "العدد": round(totals["bricks"], 2), "الوحدة": "بلوك / طوبة"},
+        {"البند": "الأسمنت", "العدد": round(totals["cement"], 2), "الوحدة": unit_tag},
+        {"البند": "الرمل", "العدد": round(totals["sand"], 3), "الوحدة": "م³"},
+        {"البند": "الدهان الداخلي", "العدد": round(totals["int_paint"], 2), "الوحدة": "لتر"},
+        {"البند": "الدهان الخارجي", "العدد": round(totals["ext_paint"], 2), "الوحدة": "لتر"},
     ]
     return pd.DataFrame(rows)
 
 
-if mode.startswith("الخيار 1"):
-    st.subheader("الخيار 1: قراءة ملف CAD (DXF) وتوليد الجدران تلقائياً")
-    uploaded_dxf = st.file_uploader("ارفع ملف DXF")
+# ---------------------------------------------------------
+# تهيئة حالة الجلسة (Session State)
+# ---------------------------------------------------------
+if "page" not in st.session_state:
+    st.session_state["page"] = "welcome"
+if "project" not in st.session_state:
+    st.session_state["project"] = {}
+if "floor_totals" not in st.session_state:
+    st.session_state["floor_totals"] = {}
 
-    if uploaded_dxf is not None:
-        if not uploaded_dxf.name.lower().endswith(".dxf"):
-            st.error("يرجى اختيار ملف بامتداد .dxf فقط.")
-            st.stop()
 
-        try:
-            parsed = parse_dxf_bytes(uploaded_dxf.getvalue())
-            unit_code = parsed["unit_code"]
-            detected_unit_label = parsed["unit_label"]
-            detected_scale = parsed["unit_scale"]
-            layer_stats = parsed["layer_stats"]
+# =========================================================
+# 1. الصفحة الترحيبية (Welcome UI)
+# =========================================================
+def render_welcome_page():
+    st.title("نظام حصر الكميات الهندسي الذكي (BOQ)")
+    st.markdown("أداة احترافية لحصر كميات الطوب واللياسة والدهانات وتسعير المشاريع متعددة الأدوار مباشرة من مخططات الأوتوكاد (DXF).")
+    st.divider()
 
-            u_col1, u_col2, u_col3 = st.columns(3)
-            u_col1.metric("وحدة القياس في الملف ($INSUNITS)", detected_unit_label)
-            u_col2.metric("معامل التحويل إلى متر", f"{detected_scale:g}")
-            u_col3.metric("رمز الوحدة الرقمي", str(unit_code))
+    col_new, col_resume = st.columns(2, gap="large")
 
+    with col_new:
+        st.markdown('<div class="welcome-card"><h3>إنشاء مشروع جديد</h3><p>ابدأ مشروعاً جديداً وحدد عدد الأدوار والإعدادات الأساسية.</p></div>', unsafe_allow_html=True)
+        proj_name = st.text_input("اسم المشروع:", value="فيلا سكنية", key="new_proj_name")
+        client_name = st.text_input("اسم العميل / المالك (اختياري):", value="", key="new_client_name")
+
+        c1, c2 = st.columns(2)
+        with c1:
+            currency = st.text_input("العملة المعتمدة:", value="ر.س", key="new_currency")
+        with c2:
+            num_floors = st.number_input(
+                "عدد الأدوار في المشروع:",
+                min_value=1,
+                max_value=15,
+                value=2,
+                step=1,
+                key="new_num_floors",
+            )
+
+        with st.expander("تخصيص أسماء الأدوار (اختياري)"):
+            floor_names = []
+            for idx in range(int(num_floors)):
+                fname = st.text_input(
+                    f"اسم الدور {idx + 1}:",
+                    value=default_floor_name(idx),
+                    key=f"new_floor_name_{idx}",
+                )
+                floor_names.append(fname.strip() or default_floor_name(idx))
+
+        if st.button("ابدأ المشروع الآن", type="primary", use_container_width=True):
+            st.session_state["project"] = {
+                "name": proj_name.strip() or "مشروع بدون اسم",
+                "client": client_name.strip(),
+                "currency": currency.strip() or "ر.س",
+                "cement_unit": CEMENT_UNIT_OPTIONS[0],
+                "floors": floor_names,
+                "unit_prices": {
+                    "الطوب": 0.0,
+                    "الأسمنت": 0.0,
+                    "الرمل": 0.0,
+                    "الدهان الداخلي": 0.0,
+                    "الدهان الخارجي": 0.0,
+                },
+            }
+            st.session_state["floor_totals"] = {}
+            st.session_state["page"] = "workspace"
+            st.rerun()
+
+    with col_resume:
+        st.markdown('<div class="welcome-card"><h3>متابعة مشروع قديم</h3><p>ارفع ملف حفظ المشروع (<code>.json</code>) لاسترجاع إعداداتك والأدوار والأسعار.</p></div>', unsafe_allow_html=True)
+        uploaded_proj = st.file_uploader("ارفع ملف المشروع المحفوظ (.json)", key="resume_proj_uploader")
+
+        if uploaded_proj is not None:
+            if not uploaded_proj.name.lower().endswith(".json"):
+                st.error("يرجى اختيار ملف بامتداد .json فقط.")
+            else:
+                try:
+                    data = json.loads(uploaded_proj.getvalue().decode("utf-8"))
+                    if "name" in data and "floors" in data:
+                        data.setdefault("cement_unit", CEMENT_UNIT_OPTIONS[0])
+                        st.success(f"تم قراءة المشروع: **{data['name']}** ({len(data['floors'])} أدوار)")
+                        if st.button("فتح المشروع والمتابعة", type="primary", use_container_width=True):
+                            st.session_state["project"] = data
+                            st.session_state["floor_totals"] = data.get("saved_floor_totals", {})
+                            st.session_state["page"] = "workspace"
+                            st.rerun()
+                    else:
+                        st.error("ملف المشروع غير مكتمل أو غير صالح.")
+                except Exception as e:
+                    st.error(f"تعذر قراءة ملف المشروع: {e}")
+
+
+# =========================================================
+# 2. محتوى تبويب الدور الواحد
+# =========================================================
+def render_floor_tab(floor_idx: int, floor_name: str):
+    pfx = f"f{floor_idx}"
+    st.subheader(f"حصر كميات: {floor_name}")
+
+    current_cement_unit = st.session_state["project"].get("cement_unit", CEMENT_UNIT_OPTIONS[0])
+    if floor_idx == 0:
+        cu_idx = CEMENT_UNIT_OPTIONS.index(current_cement_unit) if current_cement_unit in CEMENT_UNIT_OPTIONS else 0
+        cu_col, _ = st.columns([1.4, 2.6])
+        with cu_col:
+            selected_cement_unit = st.selectbox(
+                "وحدة حساب الأسمنت (تُطبّق تلقائياً على كامل المشروع):",
+                options=CEMENT_UNIT_OPTIONS,
+                index=cu_idx,
+                key="global_cement_unit_sel",
+            )
+        st.session_state["project"]["cement_unit"] = selected_cement_unit
+        cement_unit = selected_cement_unit
+    else:
+        cement_unit = current_cement_unit
+        st.caption(f"وحدة الأسمنت المعتمدة لكامل المشروع: **{cement_unit}** (يمكن تعديلها من التبويب الأول).")
+
+    with st.expander(f"معطيات الارتفاع والطوب واللياسة والدهان لـ ({floor_name})", expanded=True):
+        h1, h2, h3, h4, h5 = st.columns(5)
+        with h1:
+            floor_h = st.number_input("الارتفاع الكلي (م)", min_value=0.5, value=3.20, step=0.05, format="%.2f", key=f"{pfx}_fh")
+        with h2:
+            slab_ded = st.number_input("خصم البلاطة (م)", min_value=0.0, value=0.20, step=0.02, format="%.2f", key=f"{pfx}_sd")
+        with h3:
+            bot_ded = st.number_input("خصم السفلي (م)", min_value=0.0, value=0.10, step=0.02, format="%.2f", key=f"{pfx}_bd")
+        with h4:
+            net_wall_h = max(0.0, floor_h - slab_ded - bot_ded)
+            st.metric("الارتفاع الصافي (م)", f"{net_wall_h:.2f} م")
+        with h5:
+            ext_h = st.number_input("الارتفاع الخارجي (م)", min_value=0.1, value=3.20, step=0.05, format="%.2f", key=f"{pfx}_eh")
+
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            b_len = st.number_input("طول الطوبة (م)", min_value=0.05, value=0.40, step=0.05, format="%.2f", key=f"{pfx}_bl")
+        with b2:
+            b_h = st.number_input("ارتفاع الطوبة (م)", min_value=0.05, value=0.20, step=0.05, format="%.2f", key=f"{pfx}_bh")
+        with b3:
+            b_waste = st.number_input("هدر الطوب (%)", min_value=0.0, value=10.0, step=1.0, key=f"{pfx}_bw")
+
+        pl1, pl2, pl3, pl4, pl5, pl6 = st.columns(6)
+        with pl1:
+            int_pt = st.number_input("سمك لياسة داخلية (م)", min_value=0.001, value=0.015, step=0.001, format="%.3f", key=f"{pfx}_ipt")
+        with pl2:
+            ext_pt = st.number_input("سمك لياسة خارجية (م)", min_value=0.001, value=0.020, step=0.001, format="%.3f", key=f"{pfx}_ept")
+        with pl3:
+            sand_r = st.number_input("نسبة الرمل (1:X)", min_value=0.5, value=4.0, step=0.5, format="%.1f", key=f"{pfx}_sr")
+        with pl4:
+            int_pw = st.number_input("هدر لياسة داخلية %", min_value=0.0, value=10.0, step=1.0, key=f"{pfx}_ipw")
+        with pl5:
+            ext_pw = st.number_input("هدر لياسة خارجية %", min_value=0.0, value=10.0, step=1.0, key=f"{pfx}_epw")
+        with pl6:
+            dry_f = st.number_input("معامل المونة الجافة", min_value=1.0, value=1.25, step=0.05, format="%.2f", key=f"{pfx}_df")
+
+        pa1, pa2, pa3, pa4, pa5, pa6 = st.columns(6)
+        with pa1:
+            int_cov = st.number_input("فرد دهان داخلي (م²/لتر)", min_value=0.5, value=10.0, step=0.5, format="%.1f", key=f"{pfx}_icov")
+        with pa2:
+            int_coats = st.number_input("أوجه دهان داخلي", min_value=1, value=2, step=1, key=f"{pfx}_icoat")
+        with pa3:
+            int_p_waste = st.number_input("هدر دهان داخلي %", min_value=0.0, value=5.0, step=1.0, key=f"{pfx}_ipwst")
+        with pa4:
+            ext_cov = st.number_input("فرد دهان خارجي (م²/لتر)", min_value=0.5, value=8.0, step=0.5, format="%.1f", key=f"{pfx}_ecov")
+        with pa5:
+            ext_coats = st.number_input("أوجه دهان خارجي", min_value=1, value=2, step=1, key=f"{pfx}_ecoat")
+        with pa6:
+            ext_p_waste = st.number_input("هدر دهان خارجي %", min_value=0.0, value=10.0, step=1.0, key=f"{pfx}_epwst")
+
+    uploaded_dxf = st.file_uploader(f"ارفع ملف DXF الخاص بـ ({floor_name})", key=f"{pfx}_dxf_up")
+
+    if uploaded_dxf is None:
+        st.info(f"ارفع ملف `.dxf` لـ **{floor_name}** لبدء التوليد والحساب.")
+        return
+
+    if not uploaded_dxf.name.lower().endswith(".dxf"):
+        st.error("يرجى اختيار ملف بامتداد .dxf فقط.")
+        return
+
+    try:
+        parsed = parse_dxf_bytes(uploaded_dxf.getvalue())
+        detected_unit_label = parsed["unit_label"]
+        detected_scale = parsed["unit_scale"]
+        layer_stats = parsed["layer_stats"]
+
+        u1, u2 = st.columns([1.2, 2.0])
+        with u1:
+            st.metric("وحدة الملف ($INSUNITS)", detected_unit_label)
+        with u2:
             unit_options = [
                 ("متر (m -> m)", 1.0),
                 ("سنتيمتر (cm -> m)", 0.01),
@@ -876,476 +1019,475 @@ if mode.startswith("الخيار 1"):
                 if abs(sc - detected_scale) < 1e-9:
                     default_idx = idx
                     break
-
             unit_choice = st.selectbox(
-                "تأكيد أو تغيير وحدة القياس المعتمدة للحساب:",
+                "تأكيد وحدة القياس للحساب:",
                 options=unit_options,
                 format_func=lambda x: x[0],
                 index=default_idx,
+                key=f"{pfx}_unit_sel",
             )
             unit_scale = unit_choice[1]
 
-            all_layers = sorted(layer_stats.keys())
+        all_layers = sorted(layer_stats.keys())
 
-            st.divider()
-            st.subheader("1. اختيار طبقة السنترلاين للجدران")
-
-            brick_cl_layers = st.multiselect(
-                "طبقة السنترلاين للجدران (Wall Centerline Layer):",
-                options=all_layers,
-                default=[],
-                key="brick_cl_layers_sel",
+        # ---------------------------------------------------------
+        # 1. أنواع الجدران (متعدد الأنواع مع التسمية والسماكة)
+        # ---------------------------------------------------------
+        st.divider()
+        st.markdown("**1. أنواع الجدران (طبقات السنترلاين):**")
+        nw_col, _ = st.columns([1.2, 2.8])
+        with nw_col:
+            num_wall_types = st.number_input(
+                "عدد أنواع الجدران:", min_value=1, max_value=20, value=1, step=1, key=f"{pfx}_nwalls"
             )
 
-            cl_len_m, auto_int_len_m, auto_ext_len_m, merged_cl_geom, wall_geom = generate_walls_from_centerline(
-                layer_stats, brick_cl_layers, unit_scale, wall_thickness
-            )
-
-            if brick_cl_layers and cl_len_m > 0:
-                g1, g2, g3 = st.columns(3)
-                g1.metric("طول السنترلاين (للطوب)", f"{cl_len_m:.2f} م")
-                g2.metric("طول الجدار الداخلي (مولّد تلقائياً)", f"{auto_int_len_m:.2f} م")
-                g3.metric("طول الجدار الخارجي (مولّد تلقائياً)", f"{auto_ext_len_m:.2f} م")
-
-            # ---------------------------------------------------------
-            # 2. خصم الفتحات (متعدد الأنواع للأبواب والشبابيك)
-            # ---------------------------------------------------------
-            st.divider()
-            st.subheader("2. خصم الفتحات (الأبواب والشبابيك) — متعدد الأنواع")
-
-            cnt_col1, cnt_col2 = st.columns(2)
-            with cnt_col1:
-                num_door_types = st.number_input(
-                    "عدد أنواع الأبواب:",
-                    min_value=1,
-                    max_value=20,
-                    value=1,
-                    step=1,
-                    key="num_door_types_inp",
+        wall_types_input = []
+        for k in range(int(num_wall_types)):
+            wc1, wc2, wc3 = st.columns([1.4, 2.2, 1.0])
+            with wc1:
+                w_name = st.text_input(
+                    f"تسمية الجدار (نوع {k + 1}):",
+                    value=f"جدار {k + 1}",
+                    key=f"{pfx}_wname_{k}",
                 )
-            with cnt_col2:
-                num_window_types = st.number_input(
-                    "عدد أنواع الشبابيك:",
-                    min_value=1,
-                    max_value=20,
-                    value=1,
-                    step=1,
-                    key="num_window_types_inp",
+            with wc2:
+                w_layers = st.multiselect(
+                    f"طبقة السنترلاين ({w_name}):",
+                    options=all_layers,
+                    default=[],
+                    key=f"{pfx}_wlayers_{k}",
                 )
-
-            # --- أنواع الأبواب ---
-            st.markdown("**أ) أنواع الأبواب:**")
-            all_door_layers = []
-            total_ext_doors_m2 = 0.0
-            total_int_doors_m2 = 0.0
-
-            for i in range(int(num_door_types)):
-                d_c1, d_c2, d_c3, d_c4 = st.columns([2.2, 1.3, 1.0, 1.0])
-                with d_c1:
-                    d_layers = st.multiselect(
-                        f"طبقة دايمنشن الباب (نوع {i + 1}):",
-                        options=all_layers,
-                        default=[],
-                        key=f"door_dim_layers_{i}",
-                    )
-                with d_c2:
-                    d_loc = st.selectbox(
-                        f"موقع الباب (نوع {i + 1}):",
-                        options=["خارجي", "داخلي (بين الغرف)"],
-                        index=0,
-                        key=f"door_loc_{i}",
-                        help="الخارجي يُخصم من الطوب والداخلي والخارجي. الداخلي يُخصم من الطوب ووجهي الجدار الداخلي.",
-                    )
-                with d_c3:
-                    d_h = st.number_input(
-                        f"ارتفاع الباب {i + 1} (م)",
-                        min_value=0.05,
-                        value=2.10,
-                        step=0.05,
-                        format="%.2f",
-                        key=f"door_h_{i}",
-                    )
-                d_w_m, d_ded_m2, d_cnt = calc_opening_from_dim_layers(
-                    layer_stats, d_layers, unit_scale, d_h
+            with wc3:
+                w_thick = st.number_input(
+                    f"سماكة {w_name} (م)",
+                    min_value=0.05,
+                    value=0.20,
+                    step=0.05,
+                    format="%.2f",
+                    key=f"{pfx}_wthick_{k}",
                 )
-                with d_c4:
-                    st.metric(
-                        f"خصم باب {i + 1}",
-                        f"{d_ded_m2:.2f} م²",
-                        help=f"عدد الدايمنشن: {d_cnt} | مجموع العرض: {d_w_m:.2f} م × ارتفاع {d_h:.2f} م",
-                    )
-
-                all_door_layers.extend(d_layers)
-                if d_loc == "خارجي":
-                    total_ext_doors_m2 += d_ded_m2
-                else:
-                    total_int_doors_m2 += d_ded_m2
-
-            # --- أنواع الشبابيك ---
-            st.markdown("**ب) أنواع الشبابيك:**")
-            all_window_layers = []
-            total_windows_m2 = 0.0
-
-            for j in range(int(num_window_types)):
-                w_c1, w_c2, w_c3 = st.columns([3.0, 1.0, 1.0])
-                with w_c1:
-                    w_layers = st.multiselect(
-                        f"طبقة دايمنشن الشباك (نوع {j + 1}):",
-                        options=all_layers,
-                        default=[],
-                        key=f"window_dim_layers_{j}",
-                    )
-                with w_c2:
-                    w_h = st.number_input(
-                        f"ارتفاع الشباك {j + 1} (م)",
-                        min_value=0.05,
-                        value=1.20,
-                        step=0.05,
-                        format="%.2f",
-                        key=f"window_h_{j}",
-                    )
-                w_w_m, w_ded_m2, w_cnt = calc_opening_from_dim_layers(
-                    layer_stats, w_layers, unit_scale, w_h
-                )
-                with w_c3:
-                    st.metric(
-                        f"خصم شباك {j + 1}",
-                        f"{w_ded_m2:.2f} م²",
-                        help=f"عدد الدايمنشن: {w_cnt} | مجموع العرض: {w_w_m:.2f} م × ارتفاع {w_h:.2f} م",
-                    )
-
-                all_window_layers.extend(w_layers)
-                total_windows_m2 += w_ded_m2
-
-            unique_door_layers = list(dict.fromkeys(all_door_layers))
-            unique_window_layers = list(dict.fromkeys(all_window_layers))
-
-            # ---------------------------------------------------------
-            # المعاينة البصرية للمخطط بمقياس رسم محدد + تهشير بالعرض الفعلي
-            # ---------------------------------------------------------
-            if brick_cl_layers and cl_len_m > 0 and wall_geom is not None:
-                st.divider()
-                st.subheader("المعاينة البصرية للمخطط (الجدران المولّدة والفتحات المخصومة)")
-
-                scale_options = {
-                    "تلقائي (ملائم للشاشة)": None,
-                    "1:20 (تفصيلي)": 20,
-                    "1:25": 25,
-                    "1:50 (معماري قياسي)": 50,
-                    "1:100": 100,
-                    "1:200": 200,
+            wall_types_input.append(
+                {
+                    "name": w_name.strip() or f"جدار {k + 1}",
+                    "layers": w_layers,
+                    "thickness": w_thick,
                 }
-                sc_col1, _ = st.columns([1.2, 2.8])
-                with sc_col1:
-                    selected_scale_label = st.selectbox(
-                        "مقياس الرسم المعتمد للعرض:",
-                        options=list(scale_options.keys()),
-                        index=3,
-                        key="drawing_scale_sel",
-                    )
-                selected_scale_denom = scale_options[selected_scale_label]
+            )
 
-                if PLOTLY_AVAILABLE:
-                    door_rects = build_opening_rectangles(
-                        layer_stats,
-                        unique_door_layers,
-                        unit_scale,
-                        wall_thickness,
-                        merged_centerlines=merged_cl_geom,
-                    )
-                    window_rects = build_opening_rectangles(
-                        layer_stats,
-                        unique_window_layers,
-                        unit_scale,
-                        wall_thickness,
-                        merged_centerlines=merged_cl_geom,
-                    )
-                    fig = build_walls_preview_figure(
-                        merged_cl_geom,
-                        wall_geom,
-                        door_rects=door_rects,
-                        window_rects=window_rects,
-                        wall_thickness_m=wall_thickness,
-                        scale_denom=selected_scale_denom,
-                    )
-                    st.plotly_chart(fig, use_container_width=(selected_scale_denom is None))
-                else:
-                    st.warning("لعرض المعاينة البصرية، يرجى تثبيت مكتبة plotly بالأمر: pip install plotly")
+        cl_len_m, auto_int_len_m, auto_ext_len_m, merged_cl_geom, wall_geom, per_wall_results = generate_walls_from_types(
+            layer_stats, wall_types_input, unit_scale
+        )
+        main_wall_t = wall_types_input[0]["thickness"] if wall_types_input else 0.20
+
+        if cl_len_m > 0:
+            g1, g2, g3 = st.columns(3)
+            g1.metric("إجمالي طول السنترلاين (للطوب)", f"{cl_len_m:.2f} م")
+            g2.metric("طول الجدار الداخلي (مولّد)", f"{auto_int_len_m:.2f} م")
+            g3.metric("طول الجدار الخارجي (مولّد)", f"{auto_ext_len_m:.2f} م")
+
+        # ---------------------------------------------------------
+        # 2. الفتحات (متعدد الأنواع مع التسمية للأبواب والشبابيك)
+        # ---------------------------------------------------------
+        st.divider()
+        st.markdown("**2. خصم الفتحات (الأبواب والشبابيك):**")
+        cnt1, cnt2 = st.columns(2)
+        with cnt1:
+            num_door_types = st.number_input("عدد أنواع الأبواب:", min_value=1, max_value=20, value=1, step=1, key=f"{pfx}_ndoors")
+        with cnt2:
+            num_win_types = st.number_input("عدد أنواع الشبابيك:", min_value=1, max_value=20, value=1, step=1, key=f"{pfx}_nwins")
+
+        all_door_layers = []
+        total_ext_doors_m2 = 0.0
+        total_int_doors_m2 = 0.0
+
+        for i in range(int(num_door_types)):
+            dc0, dc1, dc2, dc3, dc4 = st.columns([1.2, 1.8, 1.1, 0.9, 0.9])
+            with dc0:
+                d_name = st.text_input(f"تسمية الباب {i + 1}:", value=f"باب {i + 1}", key=f"{pfx}_dname_{i}")
+            with dc1:
+                d_layers = st.multiselect(f"طبقة دايمنشن ({d_name}):", options=all_layers, default=[], key=f"{pfx}_dl_{i}")
+            with dc2:
+                d_loc = st.selectbox(f"موقع {d_name}:", options=["خارجي", "داخلي (بين الغرف)"], index=0, key=f"{pfx}_dloc_{i}")
+            with dc3:
+                d_h = st.number_input(f"ارتفاع {d_name} (م)", min_value=0.05, value=2.10, step=0.05, format="%.2f", key=f"{pfx}_dh_{i}")
+            d_w_m, d_ded_m2, d_cnt = calc_opening_from_dim_layers(layer_stats, d_layers, unit_scale, d_h)
+            with dc4:
+                st.metric(f"خصم {d_name}", f"{d_ded_m2:.2f} م²", help=f"العدد: {d_cnt} | العرض: {d_w_m:.2f} م")
+            all_door_layers.extend(d_layers)
+            if d_loc == "خارجي":
+                total_ext_doors_m2 += d_ded_m2
+            else:
+                total_int_doors_m2 += d_ded_m2
+
+        all_window_layers = []
+        total_windows_m2 = 0.0
+
+        for j in range(int(num_win_types)):
+            wc0, wc1, wc2, wc3 = st.columns([1.3, 2.2, 0.9, 0.9])
+            with wc0:
+                w_name_op = st.text_input(f"تسمية الشباك {j + 1}:", value=f"شباك {j + 1}", key=f"{pfx}_wopname_{j}")
+            with wc1:
+                w_layers = st.multiselect(f"طبقة دايمنشن ({w_name_op}):", options=all_layers, default=[], key=f"{pfx}_wl_{j}")
+            with wc2:
+                w_h = st.number_input(f"ارتفاع {w_name_op} (م)", min_value=0.05, value=1.20, step=0.05, format="%.2f", key=f"{pfx}_wh_{j}")
+            w_w_m, w_ded_m2, w_cnt = calc_opening_from_dim_layers(layer_stats, w_layers, unit_scale, w_h)
+            with wc3:
+                st.metric(f"خصم {w_name_op}", f"{w_ded_m2:.2f} م²", help=f"العدد: {w_cnt} | العرض: {w_w_m:.2f} م")
+            all_window_layers.extend(w_layers)
+            total_windows_m2 += w_ded_m2
+
+        unique_door_layers = list(dict.fromkeys(all_door_layers))
+        unique_window_layers = list(dict.fromkeys(all_window_layers))
+
+        if cl_len_m > 0 and wall_geom is not None:
+            st.divider()
+            scale_options = {
+                "تلقائي (ملائم للشاشة)": None,
+                "1:20 (تفصيلي)": 20,
+                "1:25": 25,
+                "1:50 (معماري قياسي)": 50,
+                "1:100": 100,
+                "1:200": 200,
+            }
+            sc1, _ = st.columns([1.2, 2.8])
+            with sc1:
+                sel_scale_lbl = st.selectbox("مقياس الرسم للعرض:", options=list(scale_options.keys()), index=3, key=f"{pfx}_scale")
+            sel_scale_denom = scale_options[sel_scale_lbl]
+
+            if PLOTLY_AVAILABLE:
+                door_rects = build_opening_rectangles(layer_stats, unique_door_layers, unit_scale, main_wall_t, merged_centerlines=merged_cl_geom)
+                window_rects = build_opening_rectangles(layer_stats, unique_window_layers, unit_scale, main_wall_t, merged_centerlines=merged_cl_geom)
+                fig = build_walls_preview_figure(
+                    merged_cl_geom,
+                    wall_geom,
+                    door_rects=door_rects,
+                    window_rects=window_rects,
+                    wall_thickness_m=main_wall_t,
+                    scale_denom=sel_scale_denom,
+                    floor_title=floor_name,
+                )
+                st.plotly_chart(fig, use_container_width=(sel_scale_denom is None))
 
             ext_openings_m2 = round(total_ext_doors_m2 + total_windows_m2, 2)
             bricks_deduction_m2 = round(ext_openings_m2 + total_int_doors_m2, 2)
             internal_deduction_m2 = round(ext_openings_m2 + (total_int_doors_m2 * 2.0), 2)
             external_deduction_m2 = ext_openings_m2
 
-            summary_rows = []
-            for lname, info in sorted(layer_stats.items()):
-                len_m = round(info["length_raw"] * unit_scale, 2)
-                dim_m = round(info["dim_sum_raw"] * unit_scale, 2)
-                if info["count"] > 0 or info["dim_count"] > 0 or info["types"]:
-                    summary_rows.append(
+            # بناء صفوف جدول المعطيات (صف لكل نوع جدار له طول + الجدار الداخلي والخارجي)
+            dxf_rows = []
+            first_wall_deducted = False
+            for wr in per_wall_results:
+                if wr["length_m"] > 0:
+                    ded_val = bricks_deduction_m2 if not first_wall_deducted else 0.0
+                    first_wall_deducted = True
+                    dxf_rows.append(
                         {
-                            "الطبقة (Layer)": lname,
-                            "عناصر الخطوط": info["count"],
-                            "طول الخطوط (م)": len_m,
-                            "عدد الدايمنشن": info["dim_count"],
-                            "مجموع الدايمنشن (م)": dim_m,
-                            "أنواع الكائنات": ", ".join(info["types"]) or "—",
+                            "خصم الفتحات (م²)": ded_val,
+                            "الطول (م)": wr["length_m"],
+                            "النوع": "طوب (سنتر لاين)",
+                            "البند": f"طوب — {wr['name']} ({wr['thickness']:.2f} م)",
                         }
                     )
 
-            with st.expander("فحص جميع الطبقات والكائنات الموجودة داخل ملف DXF"):
-                if summary_rows:
-                    render_rtl_table(pd.DataFrame(summary_rows))
-                else:
-                    st.warning("لم يتم العثور على عناصر في modelspace.")
-
-            if brick_cl_layers and cl_len_m > 0:
-                dxf_rows = [
-                    {
-                        "خصم الفتحات (م²)": bricks_deduction_m2,
-                        "الطول (م)": cl_len_m,
-                        "النوع": "طوب (سنتر لاين)",
-                        "البند": "الطوب (سنتر لاين)",
-                    },
-                    {
-                        "خصم الفتحات (م²)": internal_deduction_m2,
-                        "الطول (م)": auto_int_len_m,
-                        "النوع": "جدار داخلي",
-                        "البند": "الجدار الداخلي (مولّد تلقائياً)",
-                    },
-                    {
-                        "خصم الفتحات (م²)": external_deduction_m2,
-                        "الطول (م)": auto_ext_len_m,
-                        "النوع": "جدار خارجي",
-                        "البند": "الجدار الخارجي (مولّد تلقائياً)",
-                    },
+            dxf_rows.extend(
+                [
+                    {"خصم الفتحات (م²)": internal_deduction_m2, "الطول (م)": auto_int_len_m, "النوع": "جدار داخلي", "البند": "الجدار الداخلي (مولّد تلقائياً)"},
+                    {"خصم الفتحات (م²)": external_deduction_m2, "الطول (م)": auto_ext_len_m, "النوع": "جدار خارجي", "البند": "الجدار الخارجي (مولّد تلقائياً)"},
                 ]
+            )
 
-                st.subheader("3. جدول المعطيات (يمكنك تعديل أي رقم يدوياً — البند على اليمين)")
-                edited_dxf_df = st.data_editor(
-                    pd.DataFrame(dxf_rows),
-                    num_rows="dynamic",
-                    use_container_width=True,
-                    hide_index=True,
-                    key="editor_opt1",
-                )
+            st.markdown("**3. جدول المعطيات (قابل للتعديل اليدوي — البند على اليمين):**")
+            edited_df = st.data_editor(
+                pd.DataFrame(dxf_rows),
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                key=f"{pfx}_editor",
+            )
 
-                result_df = calculate_boq(
-                    edited_dxf_df,
-                    net_wall_height,
-                    ext_building_height,
-                    block_length,
-                    block_height,
-                    waste_percent,
-                    int_plaster_thickness,
-                    ext_plaster_thickness,
-                    sand_ratio,
-                    cement_unit,
-                    int_plaster_waste_pct,
-                    ext_plaster_waste_pct,
-                    dry_mortar_factor,
-                    int_paint_cov,
-                    int_paint_coats,
-                    int_paint_waste,
-                    ext_paint_cov,
-                    ext_paint_coats,
-                    ext_paint_waste,
-                )
+            result_df = calculate_boq(
+                edited_df, net_wall_h, ext_h, b_len, b_h, b_waste,
+                int_pt, ext_pt, sand_r, cement_unit, int_pw, ext_pw, dry_f,
+                int_cov, int_coats, int_p_waste, ext_cov, ext_coats, ext_p_waste,
+            )
 
-                unit_tag = "شوال" if cement_unit.startswith("شوال") else "طن"
-
-                stages_df = result_df[
-                    [
-                        "البند",
-                        "النوع",
-                        "الطول (م)",
-                        "الارتفاع المعتمد (م)",
-                        "المساحة قبل حذف الفتحات (م²)",
-                        "خصم الفتحات (م²)",
-                        "المساحة النهائية بعد حذف الفتحات (م²)",
-                        "عدد الطوب (بدون هدر)",
-                        "عدد الطوب النهائي (مع الهدر)",
-                        "لياسة داخلية (م²)",
-                        f"أسمنت لياسة داخلية ({unit_tag})",
-                        "رمل لياسة داخلية (م³)",
-                        "لياسة خارجية (م²)",
-                        f"أسمنت لياسة خارجية ({unit_tag})",
-                        "رمل لياسة خارجية (م³)",
-                        "مساحة دهان داخلي (م²)",
-                        "دهان داخلي (لتر)",
-                        "مساحة دهان خارجي (م²)",
-                        "دهان خارجي (لتر)",
-                    ]
+            unit_tag = "شوال" if cement_unit.startswith("شوال") else "طن"
+            stages_df = result_df[
+                [
+                    "البند", "النوع", "الطول (م)", "الارتفاع المعتمد (م)",
+                    "المساحة قبل حذف الفتحات (م²)", "خصم الفتحات (م²)", "المساحة النهائية بعد حذف الفتحات (م²)",
+                    "عدد الطوب (بدون هدر)", "عدد الطوب النهائي (مع الهدر)",
+                    "لياسة داخلية (م²)", f"أسمنت لياسة داخلية ({unit_tag})", "رمل لياسة داخلية (م³)",
+                    "لياسة خارجية (م²)", f"أسمنت لياسة خارجية ({unit_tag})", "رمل لياسة خارجية (م³)",
+                    "مساحة دهان داخلي (م²)", "دهان داخلي (لتر)",
+                    "مساحة دهان خارجي (م²)", "دهان خارجي (لتر)",
                 ]
+            ]
 
-                st.markdown("**جدول الحساب التفصيلي (من اليمين لليسار):**")
-                render_rtl_table(stages_df)
+            st.markdown(f"**جدول الحساب التفصيلي لـ ({floor_name}):**")
+            render_rtl_table(stages_df)
 
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("إجمالي الطوب النهائي (مع الهدر)", f"{float(result_df['عدد الطوب النهائي (مع الهدر)'].sum()):,.2f}")
-                m2.metric("لياسة داخلية (م²) / خارجية (م²)", f"{float(result_df['لياسة داخلية (م²)'].sum()):,.2f} | {float(result_df['لياسة خارجية (م²)'].sum()):,.2f}")
-                m3.metric("دهان داخلي (لتر)", f"{float(result_df['دهان داخلي (لتر)'].sum()):,.2f}")
-                m4.metric("دهان خارجي (لتر)", f"{float(result_df['دهان خارجي (لتر)'].sum()):,.2f}")
+            st.download_button(
+                label=f"تحميل جدول كميات {floor_name} (CSV)",
+                data=stages_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"boq_{floor_idx + 1}.csv",
+                mime="text/csv",
+                key=f"{pfx}_dl_csv",
+            )
 
+            enable_stage_round = st.checkbox(
+                f"تفعيل التقريب لأعلى لجدول الحساب التفصيلي ({floor_name}) — أي كسر يُقرّب للأعلى",
+                value=False,
+                key=f"{pfx}_stage_round_cb",
+            )
+            if enable_stage_round:
+                rounded_stages_df = build_rounded_table(stages_df)
+                render_rtl_table(rounded_stages_df)
                 st.download_button(
-                    label="تحميل جدول الكميات النهائي (CSV)",
-                    data=stages_df.to_csv(index=False).encode("utf-8-sig"),
-                    file_name="boq_bricks_plaster_paint.csv",
+                    label=f"تحميل جدول {floor_name} بعد التقريب (CSV)",
+                    data=rounded_stages_df.to_csv(index=False).encode("utf-8-sig"),
+                    file_name=f"boq_rounded_{floor_idx + 1}.csv",
                     mime="text/csv",
+                    key=f"{pfx}_dl_rounded_csv",
                 )
 
-                # ---------------------------------------------------------
-                # 4. التقريب لأعلى بعد جدول الحساب الأخير
-                # ---------------------------------------------------------
-                st.divider()
-                st.subheader("4. التقريب لأعلى بعد جدول الحساب الأخير")
-                enable_post_rounding = st.checkbox(
-                    "تفعيل التقريب لأعلى لجدول الحساب (أي كسر بعد الفاصلة يُقرّب للأعلى، مثال: 1.1 ← 2)",
-                    value=False,
-                    key="post_rounding_checkbox",
+            floor_totals = extract_floor_totals(result_df, cement_unit)
+            st.session_state["floor_totals"][floor_name] = floor_totals
+
+            st.divider()
+            st.markdown(f"**ملخص مواد ({floor_name}):**")
+            floor_mat_df = totals_to_materials_df(floor_totals, cement_unit)
+            render_rtl_table(floor_mat_df)
+
+            enable_mat_round = st.checkbox(
+                f"تفعيل التقريب لأعلى لجدول مواد ({floor_name})",
+                value=False,
+                key=f"{pfx}_mat_round_cb",
+            )
+            if enable_mat_round:
+                floor_mat_rounded_df = floor_mat_df.copy()
+                floor_mat_rounded_df["العدد [مقرب لأعلى]"] = (
+                    pd.to_numeric(floor_mat_rounded_df["العدد"], errors="coerce")
+                    .fillna(0.0)
+                    .apply(round_up_if_fraction)
+                    .astype(int)
                 )
-
-                if enable_post_rounding:
-                    rounded_df = build_rounded_table(stages_df)
-                    render_rtl_table(rounded_df)
-
-                    r1, r2, r3, r4 = st.columns(4)
-                    r1.metric("الطوب المقرب (مع الهدر)", f"{int(rounded_df['عدد الطوب النهائي (مع الهدر) [مقرب لأعلى]'].sum()):,}")
-                    r2.metric("لياسة داخلية مقربة (م²)", f"{int(rounded_df['لياسة داخلية (م²) [مقرب لأعلى]'].sum()):,}")
-                    r3.metric("لياسة خارجية مقربة (م²)", f"{int(rounded_df['لياسة خارجية (م²) [مقرب لأعلى]'].sum()):,}")
-                    r4.metric("دهان داخلي / خارجي (لتر)", f"{int(rounded_df['دهان داخلي (لتر) [مقرب لأعلى]'].sum()):,} | {int(rounded_df['دهان خارجي (لتر) [مقرب لأعلى]'].sum()):,}")
-
-                    st.download_button(
-                        label="تحميل الجدول بعد التقريب (CSV)",
-                        data=rounded_df.to_csv(index=False).encode("utf-8-sig"),
-                        file_name="boq_rounded_final.csv",
-                        mime="text/csv",
-                    )
-
-                # ---------------------------------------------------------
-                # 5. جدول المواد النهائي وخيار التقريب الخاص به
-                # ---------------------------------------------------------
-                st.divider()
-                st.subheader("5. جدول المواد النهائي (البند | العدد | الوحدة)")
-                materials_df = build_materials_summary_table(result_df, cement_unit)
-                render_rtl_table(materials_df)
-
-                enable_materials_rounding = st.checkbox(
-                    "تفعيل التقريب لأعلى لجدول المواد (أي كسر عشري يُقرّب إلى العدد الصحيح الأعلى)",
-                    value=False,
-                    key="materials_rounding_checkbox",
-                )
-
-                if enable_materials_rounding:
-                    materials_rounded_df = materials_df.copy()
-                    materials_rounded_df["العدد [مقرب لأعلى]"] = (
-                        pd.to_numeric(materials_rounded_df["العدد"], errors="coerce")
-                        .fillna(0.0)
-                        .apply(round_up_if_fraction)
-                        .astype(int)
-                    )
-                    render_rtl_table(materials_rounded_df)
-                    st.download_button(
-                        label="تحميل جدول المواد بعد التقريب (CSV)",
-                        data=materials_rounded_df.to_csv(index=False).encode("utf-8-sig"),
-                        file_name="boq_materials_rounded.csv",
-                        mime="text/csv",
-                    )
-                    pricing_base_qty = materials_rounded_df["العدد [مقرب لأعلى]"].astype(float)
-                else:
-                    st.download_button(
-                        label="تحميل جدول المواد (CSV)",
-                        data=materials_df.to_csv(index=False).encode("utf-8-sig"),
-                        file_name="boq_materials.csv",
-                        mime="text/csv",
-                    )
-                    pricing_base_qty = pd.to_numeric(materials_df["العدد"], errors="coerce").fillna(0.0)
-
-                # ---------------------------------------------------------
-                # 6. جدول تسعير المواد والتكلفة الإجمالية
-                # ---------------------------------------------------------
-                st.divider()
-                st.subheader("6. جدول تسعير المواد والتكلفة الإجمالية")
-
-                curr_col1, _ = st.columns([1, 3])
-                with curr_col1:
-                    currency_label = st.text_input("العملة المعتمدة:", value="ر.س", key="currency_input")
-
-                st.markdown("**أدخل سعر الوحدة الواحدة لكل مادة (حسب الوحدة المختارة):**")
-                price_editor_df = pd.DataFrame(
-                    {
-                        f"سعر الوحدة ({currency_label})": [0.0] * len(materials_df),
-                        "الوحدة": materials_df["الوحدة"].tolist(),
-                        "العدد": pricing_base_qty.tolist(),
-                        "البند": materials_df["البند"].tolist(),
-                    }
-                )
-
-                edited_prices_df = st.data_editor(
-                    price_editor_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    disabled=["البند", "العدد", "الوحدة"],
-                    column_config={
-                        f"سعر الوحدة ({currency_label})": st.column_config.NumberColumn(
-                            f"سعر الوحدة ({currency_label})",
-                            min_value=0.0,
-                            step=0.5,
-                            format="%.2f",
-                        )
-                    },
-                    key="materials_pricing_editor",
-                )
-
-                unit_prices = pd.to_numeric(
-                    edited_prices_df[f"سعر الوحدة ({currency_label})"], errors="coerce"
-                ).fillna(0.0)
-                line_totals = (pricing_base_qty.reset_index(drop=True) * unit_prices.reset_index(drop=True)).round(2)
-                grand_total = round(float(line_totals.sum()), 2)
-
-                final_pricing_df = pd.DataFrame(
-                    {
-                        "البند": materials_df["البند"].tolist(),
-                        "العدد": pricing_base_qty.tolist(),
-                        "الوحدة": materials_df["الوحدة"].tolist(),
-                        f"سعر الوحدة ({currency_label})": unit_prices.round(2).tolist(),
-                        f"الإجمالي ({currency_label})": line_totals.tolist(),
-                    }
-                )
-
-                total_row_df = pd.DataFrame(
-                    [
-                        {
-                            "البند": "المجموع النهائي",
-                            "العدد": None,
-                            "الوحدة": "—",
-                            f"سعر الوحدة ({currency_label})": None,
-                            f"الإجمالي ({currency_label})": grand_total,
-                        }
-                    ]
-                )
-                final_pricing_with_total = pd.concat([final_pricing_df, total_row_df], ignore_index=True)
-
-                st.markdown("**جدول التسعير النهائي:**")
-                render_rtl_table(final_pricing_with_total, highlight_last_row=True)
-
-                st.metric(f"إجمالي تكلفة المواد ({currency_label})", f"{grand_total:,.2f} {currency_label}")
-
+                render_rtl_table(floor_mat_rounded_df)
                 st.download_button(
-                    label="تحميل جدول التسعير النهائي (CSV)",
-                    data=final_pricing_with_total.to_csv(index=False).encode("utf-8-sig"),
-                    file_name="boq_materials_pricing.csv",
+                    label=f"تحميل مواد {floor_name} بعد التقريب (CSV)",
+                    data=floor_mat_rounded_df.to_csv(index=False).encode("utf-8-sig"),
+                    file_name=f"materials_rounded_{floor_idx + 1}.csv",
                     mime="text/csv",
+                    key=f"{pfx}_dl_mat_rounded_csv",
                 )
-            else:
-                st.warning("اختر طبقة السنترلاين للجدران لبدء التوليد والحساب التلقائي.")
-        except Exception as e:
-            st.error(f"تعذر قراءة ملف DXF: {e}")
+        else:
+            st.warning("اختر طبقة سنترلاين واحدة على الأقل في أنواع الجدران لبدء الحساب.")
+    except Exception as e:
+        st.error(f"تعذر قراءة ملف DXF: {e}")
+
+
+# =========================================================
+# 3. تبويب الملخص الإجمالي والتسعير للمشروع بالكامل
+# =========================================================
+def render_project_summary_tab(proj: dict):
+    st.subheader(f"الملخص الإجمالي والتسعير — {proj['name']}")
+    cement_unit = st.session_state["project"].get("cement_unit", CEMENT_UNIT_OPTIONS[0])
+    unit_tag = "شوال" if cement_unit.startswith("شوال") else "طن"
+    currency_label = proj["currency"]
+    floors = proj["floors"]
+    saved_totals = st.session_state.get("floor_totals", {})
+
+    per_floor_rows = []
+    grand = {
+        "bricks": 0.0,
+        "cement": 0.0,
+        "sand": 0.0,
+        "int_paint": 0.0,
+        "ext_paint": 0.0,
+        "int_plaster_m2": 0.0,
+        "ext_plaster_m2": 0.0,
+    }
+
+    for fname in floors:
+        ft = saved_totals.get(fname)
+        if ft:
+            per_floor_rows.append(
+                {
+                    "الدور": fname,
+                    "الحالة": "تم الحساب",
+                    "الطوب (مع الهدر)": ft["bricks"],
+                    "لياسة داخلية (م²)": ft["int_plaster_m2"],
+                    "لياسة خارجية (م²)": ft["ext_plaster_m2"],
+                    f"الأسمنت ({unit_tag})": ft["cement"],
+                    "الرمل (م³)": ft["sand"],
+                    "دهان داخلي (لتر)": ft["int_paint"],
+                    "دهان خارجي (لتر)": ft["ext_paint"],
+                }
+            )
+            for k in grand:
+                grand[k] += float(ft.get(k, 0.0))
+        else:
+            per_floor_rows.append(
+                {
+                    "الدور": fname,
+                    "الحالة": "بانتظار رفع المخطط",
+                    "الطوب (مع الهدر)": 0.0,
+                    "لياسة داخلية (م²)": 0.0,
+                    "لياسة خارجية (م²)": 0.0,
+                    f"الأسمنت ({unit_tag})": 0.0,
+                    "الرمل (م³)": 0.0,
+                    "دهان داخلي (لتر)": 0.0,
+                    "دهان خارجي (لتر)": 0.0,
+                }
+            )
+
+    st.markdown("**1. ملخص الكميات حسب الأدوار:**")
+    render_rtl_table(pd.DataFrame(per_floor_rows))
+
+    if grand["bricks"] == 0 and grand["cement"] == 0:
+        st.info("لم يتم حساب أي دور بعد. انتقل إلى تبويبات الأدوار وارفع ملفات الـ DXF لتظهر الإجماليات هنا تلقائياً.")
+        return
+
+    st.divider()
+    st.markdown("**2. جدول المواد الإجمالي للمشروع بالكامل:**")
+    materials_df = totals_to_materials_df(grand, cement_unit)
+    render_rtl_table(materials_df)
+
+    enable_round = st.checkbox(
+        "تفعيل التقريب لأعلى لجدول المواد الإجمالي (أي كسر يُقرّب للأعلى)",
+        value=False,
+        key="summary_rounding_cb",
+    )
+
+    if enable_round:
+        materials_rounded_df = materials_df.copy()
+        materials_rounded_df["العدد [مقرب لأعلى]"] = (
+            pd.to_numeric(materials_rounded_df["العدد"], errors="coerce")
+            .fillna(0.0)
+            .apply(round_up_if_fraction)
+            .astype(int)
+        )
+        render_rtl_table(materials_rounded_df)
+        pricing_base_qty = materials_rounded_df["العدد [مقرب لأعلى]"].astype(float)
     else:
-        st.info("ارفع ملف `.dxf` لبدء الحصر الهندسي المجاني.")
+        pricing_base_qty = pd.to_numeric(materials_df["العدد"], errors="coerce").fillna(0.0)
 
-elif mode.startswith("الخيار 2"):
-    st.info("الخيار 2 (CSV / Excel) قيد التجهيز.")
+    st.divider()
+    st.markdown(f"**3. جدول تسعير المواد والتكلفة الإجمالية للمشروع ({currency_label}):**")
 
-elif mode.startswith("الخيار 3"):
-    st.info("الخيار 3 (صورة / PDF) قيد التجهيز.")
+    saved_prices = proj.get("unit_prices", {})
+    default_prices = [float(saved_prices.get(item, 0.0)) for item in materials_df["البند"].tolist()]
+
+    price_editor_df = pd.DataFrame(
+        {
+            f"سعر الوحدة ({currency_label})": default_prices,
+            "الوحدة": materials_df["الوحدة"].tolist(),
+            "العدد": pricing_base_qty.tolist(),
+            "البند": materials_df["البند"].tolist(),
+        }
+    )
+
+    edited_prices_df = st.data_editor(
+        price_editor_df,
+        use_container_width=True,
+        hide_index=True,
+        disabled=["البند", "العدد", "الوحدة"],
+        column_config={
+            f"سعر الوحدة ({currency_label})": st.column_config.NumberColumn(
+                f"سعر الوحدة ({currency_label})", min_value=0.0, step=0.5, format="%.2f"
+            )
+        },
+        key="summary_pricing_editor",
+    )
+
+    unit_prices = pd.to_numeric(edited_prices_df[f"سعر الوحدة ({currency_label})"], errors="coerce").fillna(0.0)
+
+    for item_name, up in zip(materials_df["البند"].tolist(), unit_prices.tolist()):
+        st.session_state["project"].setdefault("unit_prices", {})[item_name] = float(up)
+
+    line_totals = (pricing_base_qty.reset_index(drop=True) * unit_prices.reset_index(drop=True)).round(2)
+    grand_total = round(float(line_totals.sum()), 2)
+
+    final_pricing_df = pd.DataFrame(
+        {
+            "البند": materials_df["البند"].tolist(),
+            "العدد": pricing_base_qty.tolist(),
+            "الوحدة": materials_df["الوحدة"].tolist(),
+            f"سعر الوحدة ({currency_label})": unit_prices.round(2).tolist(),
+            f"الإجمالي ({currency_label})": line_totals.tolist(),
+        }
+    )
+    total_row_df = pd.DataFrame(
+        [
+            {
+                "البند": "المجموع النهائي للمشروع",
+                "العدد": None,
+                "الوحدة": "—",
+                f"سعر الوحدة ({currency_label})": None,
+                f"الإجمالي ({currency_label})": grand_total,
+            }
+        ]
+    )
+    final_pricing_with_total = pd.concat([final_pricing_df, total_row_df], ignore_index=True)
+
+    render_rtl_table(final_pricing_with_total, highlight_last_row=True)
+    st.metric(f"التكلفة الإجمالية للمواد ({currency_label})", f"{grand_total:,.2f} {currency_label}")
+
+    st.download_button(
+        label="تحميل جدول التسعير الإجمالي للمشروع (CSV)",
+        data=final_pricing_with_total.to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"boq_total_pricing_{proj['name']}.csv",
+        mime="text/csv",
+        key="dl_summary_pricing_csv",
+    )
+
+
+# =========================================================
+# 4. صفحة العمل الرئيسية (Workspace)
+# =========================================================
+def render_workspace_page():
+    proj = st.session_state["project"]
+
+    top_c1, top_c2, top_c3 = st.columns([3.0, 1.2, 1.2])
+    with top_c1:
+        client_txt = f" — العميل: {proj['client']}" if proj.get("client") else ""
+        st.title(f"مشروع: {proj['name']}{client_txt}")
+    with top_c2:
+        save_payload = dict(proj)
+        save_payload["saved_floor_totals"] = st.session_state.get("floor_totals", {})
+        st.download_button(
+            label="حفظ المشروع (JSON)",
+            data=json.dumps(save_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+            file_name=f"{proj['name']}.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+    with top_c3:
+        if st.button("العودة للرئيسية", use_container_width=True):
+            st.session_state["page"] = "welcome"
+            st.rerun()
+
+    st.divider()
+
+    floor_names = proj["floors"]
+    tab_labels = [f"{name}" for name in floor_names] + ["الملخص الإجمالي والتسعير"]
+    tabs = st.tabs(tab_labels)
+
+    for idx, fname in enumerate(floor_names):
+        with tabs[idx]:
+            render_floor_tab(idx, fname)
+
+    with tabs[-1]:
+        render_project_summary_tab(proj)
+
+    # تثبيت شريط التبويبات وتفعيل الصعود التلقائي للأعلى عند الضغط
+    inject_fixed_tabs_and_scroll()
+
+
+# ---------------------------------------------------------
+# توجيه الصفحات
+# ---------------------------------------------------------
+if st.session_state["page"] == "welcome" or not st.session_state.get("project"):
+    render_welcome_page()
+else:
+    render_workspace_page()
