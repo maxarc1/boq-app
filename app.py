@@ -8,7 +8,6 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 try:
-    from shapely.affinity import translate
     from shapely.geometry import LineString, MultiLineString, Polygon, MultiPolygon, GeometryCollection
     from shapely.ops import nearest_points, unary_union
 except ImportError:
@@ -493,6 +492,36 @@ def generate_walls_from_types(layer_stats: dict, wall_types: list[dict], unit_sc
     return total_cl_len, round(int_len, 2), round(ext_len, 2), merged_centerlines, wall_geom, per_type_results
 
 
+def get_nearest_wall_direction(pt, merged_centerlines) -> tuple[float, float] | None:
+    """يستخرج متجه الاتجاه (ux, uy) لأقرب قطعة سنترلاين من نقطة معينة."""
+    if merged_centerlines is None or merged_centerlines.is_empty:
+        return None
+
+    best_dist = float("inf")
+    best_dir = None
+
+    def scan(geom):
+        nonlocal best_dist, best_dir
+        if isinstance(geom, LineString):
+            coords = list(geom.coords)
+            for i in range(len(coords) - 1):
+                seg = LineString([coords[i], coords[i + 1]])
+                d = seg.distance(pt)
+                if d < best_dist:
+                    dx = coords[i + 1][0] - coords[i][0]
+                    dy = coords[i + 1][1] - coords[i][1]
+                    L = math.hypot(dx, dy)
+                    if L > 1e-9:
+                        best_dist = d
+                        best_dir = (dx / L, dy / L)
+        elif isinstance(geom, (MultiLineString, GeometryCollection)):
+            for g in geom.geoms:
+                scan(g)
+
+    scan(merged_centerlines)
+    return best_dir
+
+
 def build_opening_rectangles(
     layer_stats: dict,
     layers: list[str],
@@ -500,6 +529,7 @@ def build_opening_rectangles(
     thickness_m: float,
     merged_centerlines=None,
 ) -> list[Polygon]:
+    """يحوّل خطوط الدايمنشن إلى مستطيلات بالعرض الفعلي للفتحة، مع محاذاتها تماماً لاتجاه وموقع السنترلاين."""
     rects = []
     half_t = max(thickness_m / 2.0, 0.001)
     for lname in layers:
@@ -519,13 +549,17 @@ def build_opening_rectangles(
             ux, uy = dx / seg_len, dy / seg_len
             mx, my = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
             half_w = exact_w / 2.0
-            line = LineString([(mx - ux * half_w, my - uy * half_w), (mx + ux * half_w, my + uy * half_w)])
 
+            # محاذاة اتجاه الهاتش مع اتجاه أقرب سنترلاين وإسقاط منتصفه عليه
             if merged_centerlines is not None and not merged_centerlines.is_empty:
-                mid = line.interpolate(0.5, normalized=True)
-                _, snap_pt = nearest_points(mid, merged_centerlines)
-                line = translate(line, xoff=snap_pt.x - mid.x, yoff=snap_pt.y - mid.y)
+                mid_pt = LineString([p1, p2]).interpolate(0.5, normalized=True)
+                _, snap_pt = nearest_points(mid_pt, merged_centerlines)
+                wall_dir = get_nearest_wall_direction(snap_pt, merged_centerlines)
+                if wall_dir is not None:
+                    ux, uy = wall_dir
+                mx, my = snap_pt.x, snap_pt.y
 
+            line = LineString([(mx - ux * half_w, my - uy * half_w), (mx + ux * half_w, my + uy * half_w)])
             rect = line.buffer(half_t, cap_style=2, join_style=2)
             if isinstance(rect, Polygon) and not rect.is_empty:
                 rects.append(rect)
