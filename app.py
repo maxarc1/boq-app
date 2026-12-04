@@ -9,7 +9,7 @@ import streamlit.components.v1 as components
 
 try:
     from shapely.geometry import LineString, MultiLineString, Polygon, MultiPolygon, GeometryCollection
-    from shapely.ops import nearest_points, unary_union
+    from shapely.ops import linemerge, nearest_points, unary_union
 except ImportError:
     st.error("مكتبة shapely غير مثبتة. يرجى تثبيتها بالأمر: pip install shapely")
     st.stop()
@@ -435,7 +435,7 @@ def parse_dxf_bytes(file_bytes: bytes) -> dict:
 
 
 def generate_walls_from_types(layer_stats: dict, wall_types: list[dict], unit_scale: float):
-    """يولّد الجدران من عدة أنواع بسماكات مختلفة ويدمجها هندسياً لحساب المحيط الداخلي والخارجي."""
+    """يولّد الجدران من عدة أنواع بسماكات مختلفة ويدمجها هندسياً بزوايا 90° قائمة لحساب المحيط الداخلي والخارجي."""
     all_lines = []
     all_polys = []
     per_type_results = []
@@ -451,9 +451,11 @@ def generate_walls_from_types(layer_stats: dict, wall_types: list[dict], unit_sc
 
         if lines:
             merged_t = unary_union(lines)
+            if isinstance(merged_t, MultiLineString):
+                merged_t = linemerge(merged_t)
             t_len = round(float(merged_t.length), 2)
             half_t = max(float(wt["thickness"]) / 2.0, 0.001)
-            poly_t = merged_t.buffer(half_t, join_style=2, cap_style=2)
+            poly_t = merged_t.buffer(half_t, join_style=2, cap_style=3)
             all_lines.extend(lines)
             all_polys.append(poly_t)
             per_type_results.append(
@@ -550,7 +552,6 @@ def build_opening_rectangles(
             mx, my = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
             half_w = exact_w / 2.0
 
-            # محاذاة اتجاه الهاتش مع اتجاه أقرب سنترلاين وإسقاط منتصفه عليه
             if merged_centerlines is not None and not merged_centerlines.is_empty:
                 mid_pt = LineString([p1, p2]).interpolate(0.5, normalized=True)
                 _, snap_pt = nearest_points(mid_pt, merged_centerlines)
@@ -1207,7 +1208,6 @@ def render_floor_tab(floor_idx: int, floor_name: str):
             internal_deduction_m2 = round(ext_openings_m2 + (total_int_doors_m2 * 2.0), 2)
             external_deduction_m2 = ext_openings_m2
 
-            # بناء صفوف جدول المعطيات (صف لكل نوع جدار له طول + الجدار الداخلي والخارجي)
             dxf_rows = []
             first_wall_deducted = False
             for wr in per_wall_results:
