@@ -793,8 +793,8 @@ if mode.startswith("الخيار 1"):
     st.subheader("الخيار 1: قراءة ملف CAD (DXF) وتوليد الجدران تلقائياً")
     uploaded_dxf = st.file_uploader("ارفع ملف DXF")
     if not uploaded_dxf.name.lower().endswith(".dxf"):
-    st.error("يرجى اختيار ملف بامتداد .dxf فقط.")
-    st.stop()
+        st.error("يرجى اختيار ملف بامتداد .dxf فقط.")
+        st.stop()
 
     if uploaded_dxf is not None:
         try:
