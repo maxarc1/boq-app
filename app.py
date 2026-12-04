@@ -6,8 +6,9 @@ import pandas as pd
 import streamlit as st
 
 try:
+    from shapely.affinity import translate
     from shapely.geometry import LineString, MultiLineString, Polygon, MultiPolygon, GeometryCollection
-    from shapely.ops import unary_union
+    from shapely.ops import nearest_points, unary_union
 except ImportError:
     st.error("مكتبة shapely غير مثبتة. يرجى تثبيتها بالأمر: pip install shapely")
     st.stop()
@@ -102,7 +103,6 @@ st.markdown(
         table.rtl-table tbody tr:hover td:first-child {
             background-color: #eff6ff;
         }
-        /* تمييز صف المجموع النهائي */
         table.rtl-table.has-total-row tbody tr:last-child,
         table.rtl-table.has-total-row tbody tr:last-child td,
         table.rtl-table.has-total-row tbody tr:last-child td:first-child {
@@ -281,6 +281,7 @@ INSUNITS_MAP = {
 }
 
 CEMENT_DENSITY_KG_PER_M3 = 1440.0
+PX_PER_METER_AT_1_1 = 3779.527559  # 96 DPI: 1 inch = 2.54 cm = 96 px
 
 
 def round_up_if_fraction(val: float) -> int:
@@ -354,7 +355,7 @@ def parse_dxf_bytes(file_bytes: bytes) -> dict:
                 "dim_count": 0,
                 "types": set(),
                 "segments": [],
-                "dim_segments": [],
+                "dim_items": [],
             }
             for layer in doc.layers
         }
@@ -369,7 +370,7 @@ def parse_dxf_bytes(file_bytes: bytes) -> dict:
                     "dim_count": 0,
                     "types": set(),
                     "segments": [],
-                    "dim_segments": [],
+                    "dim_items": [],
                 },
             )
             etype = ent.dxftype()
@@ -382,7 +383,9 @@ def parse_dxf_bytes(file_bytes: bytes) -> dict:
                     stats[effective_layer]["dim_count"] += 1
                     dim_seg = get_dimension_segment(ent)
                     if dim_seg:
-                        stats[effective_layer]["dim_segments"].append(dim_seg)
+                        stats[effective_layer]["dim_items"].append(
+                            {"seg": dim_seg, "width_raw": dim_val}
+                        )
                 return
 
             if etype == "INSERT":
@@ -458,18 +461,44 @@ def generate_walls_from_centerline(
 
 
 def build_opening_rectangles(
-    layer_stats: dict, layers: list[str], unit_scale: float, thickness_m: float
+    layer_stats: dict,
+    layers: list[str],
+    unit_scale: float,
+    thickness_m: float,
+    merged_centerlines=None,
 ) -> list[Polygon]:
+    """يحوّل خطوط الدايمنشن إلى مستطيلات بالعرض الفعلي للباب/الشباك وبسماكة الجدار، متمركزة على السنترلاين."""
     rects = []
     half_t = max(thickness_m / 2.0, 0.001)
     for lname in layers:
         info = layer_stats.get(lname, {})
-        for seg in info.get("dim_segments", []):
-            scaled_pts = [(x * unit_scale, y * unit_scale) for x, y in seg]
-            if len(scaled_pts) >= 2:
-                rect = LineString(scaled_pts).buffer(half_t, cap_style=2, join_style=2)
-                if isinstance(rect, Polygon) and not rect.is_empty:
-                    rects.append(rect)
+        for item in info.get("dim_items", []):
+            seg = item["seg"]
+            exact_w = float(item["width_raw"]) * unit_scale
+            p1 = (seg[0][0] * unit_scale, seg[0][1] * unit_scale)
+            p2 = (seg[1][0] * unit_scale, seg[1][1] * unit_scale)
+
+            dx = p2[0] - p1[0]
+            dy = p2[1] - p1[1]
+            seg_len = math.hypot(dx, dy)
+            if seg_len < 1e-9 or exact_w <= 0:
+                continue
+
+            # ضبط طول الخط ليكون مساوياً تماماً لعرض الباب/الشباك المقاس
+            ux, uy = dx / seg_len, dy / seg_len
+            mx, my = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
+            half_w = exact_w / 2.0
+            line = LineString([(mx - ux * half_w, my - uy * half_w), (mx + ux * half_w, my + uy * half_w)])
+
+            # إسقاط منتصف الفتحة على أقرب نقطة في السنترلاين لتوسيط الهاتش
+            if merged_centerlines is not None and not merged_centerlines.is_empty:
+                mid = line.interpolate(0.5, normalized=True)
+                _, snap_pt = nearest_points(mid, merged_centerlines)
+                line = translate(line, xoff=snap_pt.x - mid.x, yoff=snap_pt.y - mid.y)
+
+            rect = line.buffer(half_t, cap_style=2, join_style=2)
+            if isinstance(rect, Polygon) and not rect.is_empty:
+                rects.append(rect)
     return rects
 
 
@@ -511,6 +540,7 @@ def build_walls_preview_figure(
     door_rects: list[Polygon] | None = None,
     window_rects: list[Polygon] | None = None,
     wall_thickness_m: float = 0.20,
+    scale_denom: int | None = None,
 ):
     fig = go.Figure()
 
@@ -605,11 +635,13 @@ def build_walls_preview_figure(
             )
         )
 
-    fig.update_layout(
-        title="معاينة المخطط: الجدران المولّدة ومواقع الأبواب والشبابيك (تهشير 45°)",
+    scale_title = f"مقياس الرسم 1:{scale_denom}" if scale_denom else "مقياس تلقائي"
+    layout_kwargs = dict(
+        title=f"معاينة المخطط ({scale_title}) — الجدران المولّدة ومواقع الأبواب والشبابيك",
         xaxis_title="المحور X (م)",
         yaxis_title="المحور Y (م)",
-        yaxis=dict(scaleanchor="x", scaleratio=1),
+        yaxis=dict(scaleanchor="x", scaleratio=1, dtick=0.5 if (scale_denom and scale_denom <= 25) else 1.0),
+        xaxis=dict(dtick=0.5 if (scale_denom and scale_denom <= 25) else 1.0),
         legend=dict(
             title=dict(text="مفتاح الألوان"),
             orientation="v",
@@ -621,10 +653,32 @@ def build_walls_preview_figure(
             bordercolor="#CBD5E1",
             borderwidth=1,
         ),
-        height=540,
-        margin=dict(l=20, r=220, t=60, b=20),
+        margin=dict(l=55, r=230, t=65, b=50),
         plot_bgcolor="#FAFAFA",
     )
+
+    if scale_denom and wall_geom is not None:
+        minx, miny, maxx, maxy = wall_geom.bounds
+        pad_m = 0.5
+        span_x = max((maxx - minx) + 2.0 * pad_m, 1.0)
+        span_y = max((maxy - miny) + 2.0 * pad_m, 1.0)
+
+        px_per_m = PX_PER_METER_AT_1_1 / float(scale_denom)
+        plot_w = int(round(span_x * px_per_m))
+        plot_h = int(round(span_y * px_per_m))
+
+        # ضمان حدود معقولة للعرض والارتفاع مع الحفاظ على التناسب
+        fig_w = max(460, min(plot_w + 285, 2200))
+        fig_h = max(360, min(plot_h + 115, 1800))
+
+        layout_kwargs["width"] = fig_w
+        layout_kwargs["height"] = fig_h
+        layout_kwargs["xaxis"]["range"] = [minx - pad_m, maxx + pad_m]
+        layout_kwargs["yaxis"]["range"] = [miny - pad_m, maxy + pad_m]
+    else:
+        layout_kwargs["height"] = 540
+
+    fig.update_layout(**layout_kwargs)
     return fig
 
 
@@ -792,11 +846,12 @@ def build_materials_summary_table(result_df: pd.DataFrame, cement_unit_choice: s
 if mode.startswith("الخيار 1"):
     st.subheader("الخيار 1: قراءة ملف CAD (DXF) وتوليد الجدران تلقائياً")
     uploaded_dxf = st.file_uploader("ارفع ملف DXF")
-    if not uploaded_dxf.name.lower().endswith(".dxf"):
-        st.error("يرجى اختيار ملف بامتداد .dxf فقط.")
-        st.stop()
 
     if uploaded_dxf is not None:
+        if not uploaded_dxf.name.lower().endswith(".dxf"):
+            st.error("يرجى اختيار ملف بامتداد .dxf فقط.")
+            st.stop()
+
         try:
             parsed = parse_dxf_bytes(uploaded_dxf.getvalue())
             unit_code = parsed["unit_code"]
@@ -853,103 +908,173 @@ if mode.startswith("الخيار 1"):
                 g3.metric("طول الجدار الخارجي (مولّد تلقائياً)", f"{auto_ext_len_m:.2f} م")
 
             # ---------------------------------------------------------
-            # 2. خصم الفتحات (خارجية + داخلية اختيارية)
+            # 2. خصم الفتحات (متعدد الأنواع للأبواب والشبابيك)
             # ---------------------------------------------------------
             st.divider()
-            st.subheader("2. خصم الفتحات (الباب والشباك) من طبقة الدايمنشن")
+            st.subheader("2. خصم الفتحات (الأبواب والشبابيك) — متعدد الأنواع")
 
-            st.markdown("**أ) الفتحات الخارجية (على المحيط الخارجي — تُخصم من الطوب والداخلي والخارجي):**")
-            d_col1, d_col2, d_col3 = st.columns([2, 1, 1])
-            with d_col1:
-                door_dim_layers = st.multiselect(
-                    "طبقة دايمنشن الأبواب الخارجية:",
-                    options=all_layers,
-                    default=[],
-                    key="door_dim_layers_sel",
+            cnt_col1, cnt_col2 = st.columns(2)
+            with cnt_col1:
+                num_door_types = st.number_input(
+                    "عدد أنواع الأبواب:",
+                    min_value=1,
+                    max_value=20,
+                    value=1,
+                    step=1,
+                    key="num_door_types_inp",
                 )
-            with d_col2:
-                door_height = st.number_input(
-                    "ارتفاع الباب (م)", min_value=0.05, value=2.10, step=0.05, format="%.2f", key="door_h_inp"
-                )
-            door_w_m, door_deduction_m2, door_cnt = calc_opening_from_dim_layers(
-                layer_stats, door_dim_layers, unit_scale, door_height
-            )
-            with d_col3:
-                st.metric(
-                    "خصم الأبواب الخارجية (م²)",
-                    f"{door_deduction_m2:.2f} م²",
-                    help=f"عدد الدايمنشن: {door_cnt} | مجموع العرض: {door_w_m:.2f} م × ارتفاع {door_height:.2f} م",
+            with cnt_col2:
+                num_window_types = st.number_input(
+                    "عدد أنواع الشبابيك:",
+                    min_value=1,
+                    max_value=20,
+                    value=1,
+                    step=1,
+                    key="num_window_types_inp",
                 )
 
-            w_col1, w_col2, w_col3 = st.columns([2, 1, 1])
-            with w_col1:
-                window_dim_layers = st.multiselect(
-                    "طبقة دايمنشن الشبابيك:",
-                    options=all_layers,
-                    default=[],
-                    key="window_dim_layers_sel",
-                )
-            with w_col2:
-                window_height = st.number_input(
-                    "ارتفاع الشباك (م)", min_value=0.05, value=1.20, step=0.05, format="%.2f", key="window_h_inp"
-                )
-            window_w_m, window_deduction_m2, window_cnt = calc_opening_from_dim_layers(
-                layer_stats, window_dim_layers, unit_scale, window_height
-            )
-            with w_col3:
-                st.metric(
-                    "خصم الشبابيك (م²)",
-                    f"{window_deduction_m2:.2f} م²",
-                    help=f"عدد الدايمنشن: {window_cnt} | مجموع العرض: {window_w_m:.2f} م × ارتفاع {window_height:.2f} م",
-                )
+            # --- أنواع الأبواب ---
+            st.markdown("**أ) أنواع الأبواب:**")
+            all_door_layers = []
+            total_ext_doors_m2 = 0.0
+            total_int_doors_m2 = 0.0
 
-            st.markdown("**ب) الفتحات الداخلية (أبواب بين الغرف — اختياري، تُخصم من الطوب ومن وجهي الجدار الداخلي):**")
-            id_col1, id_col2, id_col3 = st.columns([2, 1, 1])
-            with id_col1:
-                int_door_dim_layers = st.multiselect(
-                    "طبقة دايمنشن الأبواب الداخلية (إن وجدت):",
-                    options=all_layers,
-                    default=[],
-                    key="int_door_dim_layers_sel",
+            for i in range(int(num_door_types)):
+                d_c1, d_c2, d_c3, d_c4 = st.columns([2.2, 1.3, 1.0, 1.0])
+                with d_c1:
+                    d_layers = st.multiselect(
+                        f"طبقة دايمنشن الباب (نوع {i + 1}):",
+                        options=all_layers,
+                        default=[],
+                        key=f"door_dim_layers_{i}",
+                    )
+                with d_c2:
+                    d_loc = st.selectbox(
+                        f"موقع الباب (نوع {i + 1}):",
+                        options=["خارجي", "داخلي (بين الغرف)"],
+                        index=0,
+                        key=f"door_loc_{i}",
+                        help="الخارجي يُخصم من الطوب والداخلي والخارجي. الداخلي يُخصم من الطوب ووجهي الجدار الداخلي.",
+                    )
+                with d_c3:
+                    d_h = st.number_input(
+                        f"ارتفاع الباب {i + 1} (م)",
+                        min_value=0.05,
+                        value=2.10,
+                        step=0.05,
+                        format="%.2f",
+                        key=f"door_h_{i}",
+                    )
+                d_w_m, d_ded_m2, d_cnt = calc_opening_from_dim_layers(
+                    layer_stats, d_layers, unit_scale, d_h
                 )
-            with id_col2:
-                int_door_height = st.number_input(
-                    "ارتفاع الباب الداخلي (م)", min_value=0.05, value=2.10, step=0.05, format="%.2f", key="int_door_h_inp"
+                with d_c4:
+                    st.metric(
+                        f"خصم باب {i + 1}",
+                        f"{d_ded_m2:.2f} م²",
+                        help=f"عدد الدايمنشن: {d_cnt} | مجموع العرض: {d_w_m:.2f} م × ارتفاع {d_h:.2f} م",
+                    )
+
+                all_door_layers.extend(d_layers)
+                if d_loc == "خارجي":
+                    total_ext_doors_m2 += d_ded_m2
+                else:
+                    total_int_doors_m2 += d_ded_m2
+
+            # --- أنواع الشبابيك ---
+            st.markdown("**ب) أنواع الشبابيك:**")
+            all_window_layers = []
+            total_windows_m2 = 0.0
+
+            for j in range(int(num_window_types)):
+                w_c1, w_c2, w_c3 = st.columns([3.0, 1.0, 1.0])
+                with w_c1:
+                    w_layers = st.multiselect(
+                        f"طبقة دايمنشن الشباك (نوع {j + 1}):",
+                        options=all_layers,
+                        default=[],
+                        key=f"window_dim_layers_{j}",
+                    )
+                with w_c2:
+                    w_h = st.number_input(
+                        f"ارتفاع الشباك {j + 1} (م)",
+                        min_value=0.05,
+                        value=1.20,
+                        step=0.05,
+                        format="%.2f",
+                        key=f"window_h_{j}",
+                    )
+                w_w_m, w_ded_m2, w_cnt = calc_opening_from_dim_layers(
+                    layer_stats, w_layers, unit_scale, w_h
                 )
-            int_door_w_m, int_door_deduction_m2, int_door_cnt = calc_opening_from_dim_layers(
-                layer_stats, int_door_dim_layers, unit_scale, int_door_height
-            )
-            with id_col3:
-                st.metric(
-                    "خصم الأبواب الداخلية (م²)",
-                    f"{int_door_deduction_m2:.2f} م²",
-                    help=f"عدد الدايمنشن: {int_door_cnt} | يُخصم ×1 من الطوب و ×2 من اللياسة والدهان الداخلي",
-                )
+                with w_c3:
+                    st.metric(
+                        f"خصم شباك {j + 1}",
+                        f"{w_ded_m2:.2f} م²",
+                        help=f"عدد الدايمنشن: {w_cnt} | مجموع العرض: {w_w_m:.2f} م × ارتفاع {w_h:.2f} م",
+                    )
+
+                all_window_layers.extend(w_layers)
+                total_windows_m2 += w_ded_m2
+
+            unique_door_layers = list(dict.fromkeys(all_door_layers))
+            unique_window_layers = list(dict.fromkeys(all_window_layers))
 
             # ---------------------------------------------------------
-            # المعاينة البصرية للمخطط + تهشير الأبواب والشبابيك 45°
+            # المعاينة البصرية للمخطط بمقياس رسم محدد + تهشير بالعرض الفعلي
             # ---------------------------------------------------------
             if brick_cl_layers and cl_len_m > 0 and wall_geom is not None:
                 st.divider()
                 st.subheader("المعاينة البصرية للمخطط (الجدران المولّدة والفتحات المخصومة)")
+
+                scale_options = {
+                    "تلقائي (ملائم للشاشة)": None,
+                    "1:20 (تفصيلي)": 20,
+                    "1:25": 25,
+                    "1:50 (معماري قياسي)": 50,
+                    "1:100": 100,
+                    "1:200": 200,
+                }
+                sc_col1, _ = st.columns([1.2, 2.8])
+                with sc_col1:
+                    selected_scale_label = st.selectbox(
+                        "مقياس الرسم المعتمد للعرض:",
+                        options=list(scale_options.keys()),
+                        index=3,
+                        key="drawing_scale_sel",
+                    )
+                selected_scale_denom = scale_options[selected_scale_label]
+
                 if PLOTLY_AVAILABLE:
-                    all_door_layers = list(dict.fromkeys(door_dim_layers + int_door_dim_layers))
-                    door_rects = build_opening_rectangles(layer_stats, all_door_layers, unit_scale, wall_thickness)
-                    window_rects = build_opening_rectangles(layer_stats, window_dim_layers, unit_scale, wall_thickness)
+                    door_rects = build_opening_rectangles(
+                        layer_stats,
+                        unique_door_layers,
+                        unit_scale,
+                        wall_thickness,
+                        merged_centerlines=merged_cl_geom,
+                    )
+                    window_rects = build_opening_rectangles(
+                        layer_stats,
+                        unique_window_layers,
+                        unit_scale,
+                        wall_thickness,
+                        merged_centerlines=merged_cl_geom,
+                    )
                     fig = build_walls_preview_figure(
                         merged_cl_geom,
                         wall_geom,
                         door_rects=door_rects,
                         window_rects=window_rects,
                         wall_thickness_m=wall_thickness,
+                        scale_denom=selected_scale_denom,
                     )
-                    st.plotly_chart(fig, use_container_width=True)
+                    st.plotly_chart(fig, use_container_width=(selected_scale_denom is None))
                 else:
                     st.warning("لعرض المعاينة البصرية، يرجى تثبيت مكتبة plotly بالأمر: pip install plotly")
 
-            ext_openings_m2 = round(door_deduction_m2 + window_deduction_m2, 2)
-            bricks_deduction_m2 = round(ext_openings_m2 + int_door_deduction_m2, 2)
-            internal_deduction_m2 = round(ext_openings_m2 + (int_door_deduction_m2 * 2.0), 2)
+            ext_openings_m2 = round(total_ext_doors_m2 + total_windows_m2, 2)
+            bricks_deduction_m2 = round(ext_openings_m2 + total_int_doors_m2, 2)
+            internal_deduction_m2 = round(ext_openings_m2 + (total_int_doors_m2 * 2.0), 2)
             external_deduction_m2 = ext_openings_m2
 
             summary_rows = []
