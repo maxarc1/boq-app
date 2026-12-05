@@ -259,6 +259,8 @@ DEFAULT_FLOOR_NAMES = [
     "الملحق العلوي",
 ]
 
+DEFAULT_ROOM_CATEGORIES = ["غرفة", "صالة", "حمام", "مطبخ", "حوش"]
+
 
 def default_floor_name(idx: int) -> str:
     if idx < len(DEFAULT_FLOOR_NAMES):
@@ -494,8 +496,50 @@ def generate_walls_from_types(layer_stats: dict, wall_types: list[dict], unit_sc
     return total_cl_len, round(int_len, 2), round(ext_len, 2), merged_centerlines, wall_geom, per_type_results
 
 
+def extract_rooms_from_walls(wall_geom) -> list[dict]:
+    """يستخرج الفراغات المغلقة (الغرف) تلقائياً من الجدران المولّدة ويعطي كل فراغ معرفاً داخلياً ثابتاً."""
+    raw_rooms = []
+    polygons = []
+    if isinstance(wall_geom, Polygon):
+        polygons = [wall_geom]
+    elif isinstance(wall_geom, MultiPolygon):
+        polygons = list(wall_geom.geoms)
+
+    for poly in polygons:
+        for interior in poly.interiors:
+            room_poly = Polygon(interior)
+            area = float(room_poly.area)
+            if area >= 0.25:
+                pt = room_poly.representative_point()
+                raw_rooms.append(
+                    {
+                        "area_m2": round(area, 2),
+                        "perimeter_m": round(float(room_poly.length), 2),
+                        "x": float(pt.x),
+                        "y": float(pt.y),
+                    }
+                )
+
+    raw_rooms.sort(key=lambda r: (-round(r["y"], 1), -round(r["x"], 1)))
+    for idx, r in enumerate(raw_rooms, start=1):
+        r["id"] = idx
+    return raw_rooms
+
+
+def assign_shared_room_numbers(rooms: list[dict], room_cats: dict[int, str], default_cat: str):
+    """يعطي نفس الرقم للأسماء المتشابهة (مثلاً كل غرفة تأخذ رقم 1، كل صالة رقم 2...)."""
+    cat_to_num = {}
+    next_num = 1
+    for r in rooms:
+        cat = str(room_cats.get(r["id"], default_cat)).strip() or default_cat
+        if cat not in cat_to_num:
+            cat_to_num[cat] = next_num
+            next_num += 1
+        r["cat"] = cat
+        r["display_num"] = cat_to_num[cat]
+
+
 def get_nearest_wall_direction(pt, merged_centerlines) -> tuple[float, float] | None:
-    """يستخرج متجه الاتجاه (ux, uy) لأقرب قطعة سنترلاين من نقطة معينة."""
     if merged_centerlines is None or merged_centerlines.is_empty:
         return None
 
@@ -531,7 +575,6 @@ def build_opening_rectangles(
     thickness_m: float,
     merged_centerlines=None,
 ) -> list[Polygon]:
-    """يحوّل خطوط الدايمنشن إلى مستطيلات بالعرض الفعلي للفتحة، مع محاذاتها تماماً لاتجاه وموقع السنترلاين."""
     rects = []
     half_t = max(thickness_m / 2.0, 0.001)
     for lname in layers:
@@ -604,6 +647,7 @@ def build_walls_preview_figure(
     wall_geom,
     door_rects: list[Polygon] | None = None,
     window_rects: list[Polygon] | None = None,
+    rooms: list[dict] | None = None,
     wall_thickness_m: float = 0.20,
     scale_denom: int | None = None,
     floor_title: str = "",
@@ -641,28 +685,66 @@ def build_walls_preview_figure(
         collect_lines(merged_centerlines)
 
     if ext_x:
-        fig.add_trace(go.Scatter(x=ext_x, y=ext_y, mode="lines", name="الجدار الخارجي (أحمر)", line=dict(color="#E63946", width=3)))
+        fig.add_trace(go.Scatter(x=ext_x, y=ext_y, mode="lines", name="الجدار الخارجي (أحمر)", line=dict(color="#E63946", width=3), hoverinfo="skip"))
     if int_x:
-        fig.add_trace(go.Scatter(x=int_x, y=int_y, mode="lines", name="الجدار الداخلي (بنفسجي)", line=dict(color="#6D28D9", width=3)))
+        fig.add_trace(go.Scatter(x=int_x, y=int_y, mode="lines", name="الجدار الداخلي (بنفسجي)", line=dict(color="#6D28D9", width=3), hoverinfo="skip"))
     if cl_x:
-        fig.add_trace(go.Scatter(x=cl_x, y=cl_y, mode="lines", name="السنترلاين / الطوب (أخضر متقطع)", line=dict(color="#2A9D8F", width=2, dash="dash")))
+        fig.add_trace(go.Scatter(x=cl_x, y=cl_y, mode="lines", name="السنترلاين / الطوب (أخضر متقطع)", line=dict(color="#2A9D8F", width=2, dash="dash"), hoverinfo="skip"))
 
     hatch_spacing = max(wall_thickness_m * 0.40, 0.06)
 
     if door_rects:
         dx, dy = extract_hatch_xy(door_rects, spacing=hatch_spacing)
-        fig.add_trace(go.Scatter(x=dx, y=dy, mode="lines", name="الأبواب المخصومة (تهشير أسود 45°)", line=dict(color="#000000", width=2)))
+        fig.add_trace(go.Scatter(x=dx, y=dy, mode="lines", name="الأبواب المخصومة (تهشير أسود 45°)", line=dict(color="#000000", width=2), hoverinfo="skip"))
     if window_rects:
         wx, wy = extract_hatch_xy(window_rects, spacing=hatch_spacing)
-        fig.add_trace(go.Scatter(x=wx, y=wy, mode="lines", name="الشبابيك المخصومة (تهشير أزرق 45°)", line=dict(color="#0066FF", width=2)))
+        fig.add_trace(go.Scatter(x=wx, y=wy, mode="lines", name="الشبابيك المخصومة (تهشير أزرق 45°)", line=dict(color="#0066FF", width=2), hoverinfo="skip"))
+
+    annotations = []
+    if rooms:
+        fig.add_trace(
+            go.Scatter(
+                x=[r["x"] for r in rooms],
+                y=[r["y"] for r in rooms],
+                mode="markers+text",
+                name="الفراغات (اضغط للتعديل)",
+                text=[str(r["display_num"]) for r in rooms],
+                customdata=[r["id"] for r in rooms],
+                textposition="middle center",
+                textfont=dict(color="#FFFFFF", size=12, family="Arial Black"),
+                marker=dict(size=26, color="#0F172A", line=dict(color="#FFFFFF", width=2)),
+                hovertext=[
+                    f"{r['display_num']} - {r['cat']} | المساحة: {r['area_m2']} م² (اضغط للتعديل)"
+                    for r in rooms
+                ],
+                hoverinfo="text",
+            )
+        )
+        for r in rooms:
+            annotations.append(
+                dict(
+                    x=r["x"],
+                    y=r["y"],
+                    text=f"<b>{r['display_num']} - {r['cat']}</b>",
+                    showarrow=False,
+                    yshift=-24,
+                    font=dict(size=12, color="#0F172A"),
+                    bgcolor="rgba(255, 255, 255, 0.88)",
+                    bordercolor="#CBD5E1",
+                    borderwidth=1,
+                    borderpad=3,
+                )
+            )
 
     scale_title = f"مقياس الرسم 1:{scale_denom}" if scale_denom else "مقياس تلقائي"
     layout_kwargs = dict(
-        title=f"معاينة {floor_title} ({scale_title})",
+        title=f"معاينة {floor_title} ({scale_title}) — اضغط على رقم أي فراغ لتعديله",
         xaxis_title="المحور X (م)",
         yaxis_title="المحور Y (م)",
+        clickmode="event+select",
         yaxis=dict(scaleanchor="x", scaleratio=1, dtick=0.5 if (scale_denom and scale_denom <= 25) else 1.0),
         xaxis=dict(dtick=0.5 if (scale_denom and scale_denom <= 25) else 1.0),
+        annotations=annotations,
         legend=dict(
             title=dict(text="مفتاح الألوان"),
             orientation="v",
@@ -819,8 +901,15 @@ def calculate_boq(
     return out
 
 
-def extract_floor_totals(result_df: pd.DataFrame, cement_unit_choice: str) -> dict:
+def extract_floor_totals(
+    result_df: pd.DataFrame,
+    cement_unit_choice: str,
+    ceramic_items: dict[str, float] | None = None,
+    skirting_items: dict[str, float] | None = None,
+) -> dict:
     unit_tag = "شوال" if cement_unit_choice.startswith("شوال") else "طن"
+    cer_dict = {k: round(float(v), 2) for k, v in (ceramic_items or {}).items()}
+    sk_dict = {k: round(float(v), 2) for k, v in (skirting_items or {}).items()}
     return {
         "bricks": round(float(result_df["عدد الطوب النهائي (مع الهدر)"].sum()), 2),
         "cement": round(
@@ -841,18 +930,27 @@ def extract_floor_totals(result_df: pd.DataFrame, cement_unit_choice: str) -> di
         "ext_paint": round(float(result_df["دهان خارجي (لتر)"].sum()), 2),
         "int_plaster_m2": round(float(result_df["لياسة داخلية (م²)"].sum()), 2),
         "ext_plaster_m2": round(float(result_df["لياسة خارجية (م²)"].sum()), 2),
+        "ceramic_items": cer_dict,
+        "skirting_items": sk_dict,
     }
 
 
 def totals_to_materials_df(totals: dict, cement_unit_choice: str) -> pd.DataFrame:
     unit_tag = "شوال" if cement_unit_choice.startswith("شوال") else "طن"
     rows = [
-        {"البند": "الطوب", "العدد": round(totals["bricks"], 2), "الوحدة": "بلوك / طوبة"},
-        {"البند": "الأسمنت", "العدد": round(totals["cement"], 2), "الوحدة": unit_tag},
-        {"البند": "الرمل", "العدد": round(totals["sand"], 3), "الوحدة": "م³"},
-        {"البند": "الدهان الداخلي", "العدد": round(totals["int_paint"], 2), "الوحدة": "لتر"},
-        {"البند": "الدهان الخارجي", "العدد": round(totals["ext_paint"], 2), "الوحدة": "لتر"},
+        {"البند": "الطوب", "العدد": round(totals.get("bricks", 0.0), 2), "الوحدة": "بلوك / طوبة"},
+        {"البند": "الأسمنت", "العدد": round(totals.get("cement", 0.0), 2), "الوحدة": unit_tag},
+        {"البند": "الرمل", "العدد": round(totals.get("sand", 0.0), 3), "الوحدة": "م³"},
+        {"البند": "الدهان الداخلي", "العدد": round(totals.get("int_paint", 0.0), 2), "الوحدة": "لتر"},
+        {"البند": "الدهان الخارجي", "العدد": round(totals.get("ext_paint", 0.0), 2), "الوحدة": "لتر"},
     ]
+
+    for cname, qty_m2 in totals.get("ceramic_items", {}).items():
+        rows.append({"البند": f"أرضيات — {cname}", "العدد": round(float(qty_m2), 2), "الوحدة": "م²"})
+
+    for sname, qty_lm in totals.get("skirting_items", {}).items():
+        rows.append({"البند": f"وزرات — {sname}", "العدد": round(float(qty_lm), 2), "الوحدة": "م.ط"})
+
     return pd.DataFrame(rows)
 
 
@@ -872,7 +970,7 @@ if "floor_totals" not in st.session_state:
 # =========================================================
 def render_welcome_page():
     st.title("نظام حصر الكميات الهندسي الذكي (BOQ)")
-    st.markdown("أداة احترافية لحصر كميات الطوب واللياسة والدهانات وتسعير المشاريع متعددة الأدوار مباشرة من مخططات الأوتوكاد (DXF).")
+    st.markdown("أداة احترافية لحصر كميات الطوب واللياسة والدهانات والسيراميك والوزرات وتسعير المشاريع متعددة الأدوار مباشرة من مخططات الأوتوكاد (DXF).")
     st.divider()
 
     col_new, col_resume = st.columns(2, gap="large")
@@ -912,13 +1010,7 @@ def render_welcome_page():
                 "currency": currency.strip() or "ر.س",
                 "cement_unit": CEMENT_UNIT_OPTIONS[0],
                 "floors": floor_names,
-                "unit_prices": {
-                    "الطوب": 0.0,
-                    "الأسمنت": 0.0,
-                    "الرمل": 0.0,
-                    "الدهان الداخلي": 0.0,
-                    "الدهان الخارجي": 0.0,
-                },
+                "unit_prices": {},
             }
             st.session_state["floor_totals"] = {}
             st.session_state["page"] = "workspace"
@@ -936,6 +1028,7 @@ def render_welcome_page():
                     data = json.loads(uploaded_proj.getvalue().decode("utf-8"))
                     if "name" in data and "floors" in data:
                         data.setdefault("cement_unit", CEMENT_UNIT_OPTIONS[0])
+                        data.setdefault("unit_prices", {})
                         st.success(f"تم قراءة المشروع: **{data['name']}** ({len(data['floors'])} أدوار)")
                         if st.button("فتح المشروع والمتابعة", type="primary", use_container_width=True):
                             st.session_state["project"] = data
@@ -972,7 +1065,7 @@ def render_floor_tab(floor_idx: int, floor_name: str):
         cement_unit = current_cement_unit
         st.caption(f"وحدة الأسمنت المعتمدة لكامل المشروع: **{cement_unit}** (يمكن تعديلها من التبويب الأول).")
 
-    with st.expander(f"معطيات الارتفاع والطوب واللياسة والدهان لـ ({floor_name})", expanded=True):
+    with st.expander(f"معطيات الارتفاع والطوب واللياسة والدهان والسيراميك والوزرات لـ ({floor_name})", expanded=True):
         h1, h2, h3, h4, h5 = st.columns(5)
         with h1:
             floor_h = st.number_input("الارتفاع الكلي (م)", min_value=0.5, value=3.20, step=0.05, format="%.2f", key=f"{pfx}_fh")
@@ -1021,6 +1114,54 @@ def render_floor_tab(floor_idx: int, floor_name: str):
             ext_coats = st.number_input("أوجه دهان خارجي", min_value=1, value=2, step=1, key=f"{pfx}_ecoat")
         with pa6:
             ext_p_waste = st.number_input("هدر دهان خارجي %", min_value=0.0, value=10.0, step=1.0, key=f"{pfx}_epwst")
+
+        # --- معطيات أنواع السيراميك ---
+        st.markdown("---")
+        st.markdown("**معطيات أنواع السيراميك (الأرضيات):**")
+        nc_col, _ = st.columns([1.2, 2.8])
+        with nc_col:
+            num_ceramic_types = st.number_input(
+                "عدد أنواع السيراميك:", min_value=1, max_value=20, value=2, step=1, key=f"{pfx}_nceramics"
+            )
+
+        ceramic_types_map = {}
+        for c_idx in range(int(num_ceramic_types)):
+            cc1, cc2, cc3, cc4 = st.columns([1.8, 1.0, 1.0, 1.0])
+            default_c_name = "بورسلان 60×60" if c_idx == 0 else ("سيراميك 40×40" if c_idx == 1 else f"سيراميك {c_idx + 1}")
+            with cc1:
+                c_name = st.text_input(f"اسم السيراميك {c_idx + 1}:", value=default_c_name, key=f"{pfx}_cname_{c_idx}")
+            with cc2:
+                c_len = st.number_input(f"طول {c_idx + 1} (م)", min_value=0.05, value=0.60 if c_idx == 0 else 0.40, step=0.05, format="%.2f", key=f"{pfx}_clen_{c_idx}")
+            with cc3:
+                c_wid = st.number_input(f"عرض {c_idx + 1} (م)", min_value=0.05, value=0.60 if c_idx == 0 else 0.40, step=0.05, format="%.2f", key=f"{pfx}_cwid_{c_idx}")
+            with cc4:
+                c_thk = st.number_input(f"سمك {c_idx + 1} (م)", min_value=0.001, value=0.010, step=0.001, format="%.3f", key=f"{pfx}_cthk_{c_idx}")
+            clean_c_name = c_name.strip() or f"سيراميك {c_idx + 1}"
+            ceramic_types_map[clean_c_name] = {"length": c_len, "width": c_wid, "thickness": c_thk}
+
+        # --- معطيات أنواع الوزرات ---
+        st.markdown("---")
+        st.markdown("**معطيات أنواع الوزرات (النعلات):**")
+        ns_col, _ = st.columns([1.2, 2.8])
+        with ns_col:
+            num_skirting_types = st.number_input(
+                "عدد أنواع الوزرات:", min_value=1, max_value=20, value=1, step=1, key=f"{pfx}_nskirtings"
+            )
+
+        skirting_types_map = {}
+        for s_idx in range(int(num_skirting_types)):
+            sc1, sc2, sc3, sc4 = st.columns([1.8, 1.0, 1.0, 1.0])
+            default_s_name = "وزرة بورسلان 60×10" if s_idx == 0 else f"وزرة {s_idx + 1}"
+            with sc1:
+                s_name = st.text_input(f"اسم الوزرة {s_idx + 1}:", value=default_s_name, key=f"{pfx}_sname_{s_idx}")
+            with sc2:
+                s_len = st.number_input(f"طول الوزرة {s_idx + 1} (م)", min_value=0.05, value=0.60, step=0.05, format="%.2f", key=f"{pfx}_slen_{s_idx}")
+            with sc3:
+                s_wid = st.number_input(f"ارتفاع/عرض الوزرة {s_idx + 1} (م)", min_value=0.02, value=0.10, step=0.01, format="%.2f", key=f"{pfx}_swid_{s_idx}")
+            with sc4:
+                s_thk = st.number_input(f"سمك الوزرة {s_idx + 1} (م)", min_value=0.001, value=0.010, step=0.001, format="%.3f", key=f"{pfx}_sthk_{s_idx}")
+            clean_s_name = s_name.strip() or f"وزرة {s_idx + 1}"
+            skirting_types_map[clean_s_name] = {"length": s_len, "width": s_wid, "thickness": s_thk}
 
     uploaded_dxf = st.file_uploader(f"ارفع ملف DXF الخاص بـ ({floor_name})", key=f"{pfx}_dxf_up")
 
@@ -1175,20 +1316,51 @@ def render_floor_tab(floor_idx: int, floor_name: str):
         unique_window_layers = list(dict.fromkeys(all_window_layers))
 
         if cl_len_m > 0 and wall_geom is not None:
-            st.divider()
-            scale_options = {
-                "تلقائي (ملائم للشاشة)": None,
-                "1:20 (تفصيلي)": 20,
-                "1:25": 25,
-                "1:50 (معماري قياسي)": 50,
-                "1:100": 100,
-                "1:200": 200,
-            }
-            sc1, _ = st.columns([1.2, 2.8])
-            with sc1:
-                sel_scale_lbl = st.selectbox("مقياس الرسم للعرض:", options=list(scale_options.keys()), index=3, key=f"{pfx}_scale")
-            sel_scale_denom = scale_options[sel_scale_lbl]
+            rooms = extract_rooms_from_walls(wall_geom)
 
+            # خيارات تصنيف الفراغات (مقروءة قبل الرسم لتمكين التعديل من الرسم والجدول معاً)
+            st.divider()
+            sc1, sc2 = st.columns([1.2, 2.2])
+            with sc1:
+                scale_options = {
+                    "تلقائي (ملائم للشاشة)": None,
+                    "1:20 (تفصيلي)": 20,
+                    "1:25": 25,
+                    "1:50 (معماري قياسي)": 50,
+                    "1:100": 100,
+                    "1:200": 200,
+                }
+                sel_scale_lbl = st.selectbox("مقياس الرسم للعرض:", options=list(scale_options.keys()), index=3, key=f"{pfx}_scale")
+                sel_scale_denom = scale_options[sel_scale_lbl]
+            with sc2:
+                extra_cats_txt = st.text_input(
+                    "إضافة تصنيفات فراغات أخرى (افصل بينها بفاصلة):",
+                    value="",
+                    placeholder="مثال: مجلس، ممر، مستودع، غرفة غسيل",
+                    key=f"{pfx}_extra_cats",
+                )
+
+            extra_cats = [x.strip() for x in extra_cats_txt.replace("،", ",").split(",") if x.strip()]
+            room_cat_options = list(dict.fromkeys(DEFAULT_ROOM_CATEGORIES + extra_cats))
+
+            # تهيئة حالة تصنيفات الفراغات في Session State
+            cat_state_key = f"{pfx}_room_cats_state"
+            ed_ver_key = f"{pfx}_room_ed_ver"
+            if ed_ver_key not in st.session_state:
+                st.session_state[ed_ver_key] = 0
+            if cat_state_key not in st.session_state:
+                st.session_state[cat_state_key] = {}
+
+            room_cats = st.session_state[cat_state_key]
+            for r in rooms:
+                if r["id"] not in room_cats or room_cats[r["id"]] not in room_cat_options:
+                    room_cats[r["id"]] = room_cat_options[0]
+
+            # إعطاء نفس الرقم للأسماء المتشابهة
+            assign_shared_room_numbers(rooms, room_cats, room_cat_options[0])
+
+            # عرض الرسم التفاعلي (مع إمكانية النقر على أي فراغ لتعديله)
+            clicked_room_id = None
             if PLOTLY_AVAILABLE:
                 door_rects = build_opening_rectangles(layer_stats, unique_door_layers, unit_scale, main_wall_t, merged_centerlines=merged_cl_geom)
                 window_rects = build_opening_rectangles(layer_stats, unique_window_layers, unit_scale, main_wall_t, merged_centerlines=merged_cl_geom)
@@ -1197,12 +1369,256 @@ def render_floor_tab(floor_idx: int, floor_name: str):
                     wall_geom,
                     door_rects=door_rects,
                     window_rects=window_rects,
+                    rooms=rooms,
                     wall_thickness_m=main_wall_t,
                     scale_denom=sel_scale_denom,
                     floor_title=floor_name,
                 )
-                st.plotly_chart(fig, use_container_width=(sel_scale_denom is None))
+                try:
+                    chart_event = st.plotly_chart(
+                        fig,
+                        use_container_width=(sel_scale_denom is None),
+                        on_select="rerun",
+                        selection_mode="points",
+                        key=f"{pfx}_plotly_interactive",
+                    )
+                    if chart_event and getattr(chart_event, "selection", None):
+                        pts = chart_event.selection.get("points", [])
+                        for pt in pts:
+                            cd = pt.get("customdata")
+                            if cd is not None:
+                                clicked_room_id = int(cd)
+                                break
+                except TypeError:
+                    # في حال كانت نسخة Streamlit قديمة لا تدعم on_select
+                    st.plotly_chart(fig, use_container_width=(sel_scale_denom is None))
 
+            # شريط التعديل السريع عند النقر على فراغ من داخل الرسم
+            if clicked_room_id is not None:
+                target_room = next((r for r in rooms if r["id"] == clicked_room_id), None)
+                if target_room is not None:
+                    with st.container(border=True):
+                        st.markdown(
+                            f"**تعديل الفراغ المختار من الرسم:** "
+                            f"الرقم الحالي: **{target_room['display_num']}** | "
+                            f"التصنيف الحالي: **{target_room['cat']}** | "
+                            f"المساحة: **{target_room['area_m2']} م²**"
+                        )
+                        qc1, qc2 = st.columns([2.2, 1.0])
+                        cur_idx = room_cat_options.index(target_room["cat"]) if target_room["cat"] in room_cat_options else 0
+                        with qc1:
+                            new_cat_choice = st.selectbox(
+                                "اختر التصنيف الجديد لهذا الفراغ:",
+                                options=room_cat_options,
+                                index=cur_idx,
+                                key=f"{pfx}_quick_sel_{clicked_room_id}",
+                            )
+                        with qc2:
+                            st.write("")
+                            st.write("")
+                            if st.button("تطبيق التعديل", type="primary", use_container_width=True, key=f"{pfx}_quick_apply_{clicked_room_id}"):
+                                st.session_state[cat_state_key][clicked_room_id] = new_cat_choice
+                                st.session_state[ed_ver_key] += 1
+                                st.rerun()
+
+            floor_ceramic_totals = {cname: 0.0 for cname in ceramic_types_map.keys()}
+            floor_skirting_totals = {sname: 0.0 for sname in skirting_types_map.keys()}
+
+            # ---------------------------------------------------------
+            # 3. جدول تصنيف الفراغات + جدول السيراميك + جدول الوزرات
+            # ---------------------------------------------------------
+            if rooms:
+                st.divider()
+                st.subheader(f"3. تصنيف الفراغات وحساب السيراميك والوزرات ({floor_name})")
+                st.caption("ملاحظة: الفراغات التي تحمل نفس التصنيف تأخذ تلقائياً نفس الرقم على الرسم وفي الجداول. يمكنك التعديل من الرسم أو من الجدول أدناه.")
+
+                # أ) جدول تصنيف الفراغات
+                st.markdown("**أ) جدول تصنيف الفراغات:**")
+                rooms_base_df = pd.DataFrame(
+                    [
+                        {
+                            "التصنيف": r["cat"],
+                            "المحيط (م)": r["perimeter_m"],
+                            "المساحة الصافية (م²)": r["area_m2"],
+                            "رقم الفراغ": r["display_num"],
+                        }
+                        for r in rooms
+                    ]
+                )
+                edited_rooms_df = st.data_editor(
+                    rooms_base_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=["رقم الفراغ", "المساحة الصافية (م²)", "المحيط (م)"],
+                    column_config={
+                        "التصنيف": st.column_config.SelectboxColumn(
+                            "التصنيف",
+                            options=room_cat_options,
+                            required=True,
+                        )
+                    },
+                    key=f"{pfx}_rooms_cat_editor_{st.session_state[ed_ver_key]}",
+                )
+
+                # مزامنة أي تعديل تم في الجدول مع الرسم والأرقام المشتركة
+                changed_in_table = False
+                new_cats_list = edited_rooms_df["التصنيف"].tolist()
+                for r, new_c in zip(rooms, new_cats_list):
+                    if str(new_c) != str(room_cats.get(r["id"])):
+                        room_cats[r["id"]] = str(new_c)
+                        changed_in_table = True
+
+                if changed_in_table:
+                    st.session_state[cat_state_key] = room_cats
+                    st.rerun()
+
+                # ب) جدول السيراميك (الأرضيات)
+                st.markdown("**ب) جدول السيراميك (اختر نوع السيراميك المدخل في المعطيات لكل فراغ):**")
+                ceramic_options = list(ceramic_types_map.keys()) + ["بدون سيراميك"]
+                ceramic_base_df = pd.DataFrame(
+                    {
+                        "نسبة الهدر (%)": [10.0] * len(rooms),
+                        "نوع السيراميك": [ceramic_options[0]] * len(rooms),
+                        "المساحة الصافية (م²)": [r["area_m2"] for r in rooms],
+                        "التصنيف": [r["cat"] for r in rooms],
+                        "رقم الفراغ": [r["display_num"] for r in rooms],
+                    }
+                )
+                edited_ceramic_df = st.data_editor(
+                    ceramic_base_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=["رقم الفراغ", "التصنيف", "المساحة الصافية (م²)"],
+                    column_config={
+                        "نوع السيراميك": st.column_config.SelectboxColumn(
+                            "نوع السيراميك",
+                            options=ceramic_options,
+                            required=True,
+                        ),
+                        "نسبة الهدر (%)": st.column_config.NumberColumn(
+                            "نسبة الهدر (%)", min_value=0.0, max_value=50.0, step=1.0, format="%.1f"
+                        ),
+                    },
+                    key=f"{pfx}_ceramic_editor",
+                )
+
+                calc_cer_df = edited_ceramic_df.copy()
+                calc_cer_df["المساحة الصافية (م²)"] = pd.to_numeric(calc_cer_df["المساحة الصافية (م²)"], errors="coerce").fillna(0.0)
+                calc_cer_df["نسبة الهدر (%)"] = pd.to_numeric(calc_cer_df["نسبة الهدر (%)"], errors="coerce").fillna(0.0)
+                calc_cer_df["المساحة مع الهدر (م²)"] = calc_cer_df.apply(
+                    lambda r: 0.0
+                    if str(r["نوع السيراميك"]) == "بدون سيراميك"
+                    else round(float(r["المساحة الصافية (م²)"]) * (1.0 + float(r["نسبة الهدر (%)"]) / 100.0), 2),
+                    axis=1,
+                )
+
+                cer_summary_rows = []
+                for cname, grp in calc_cer_df[calc_cer_df["نوع السيراميك"] != "بدون سيراميك"].groupby("نوع السيراميك"):
+                    dims = ceramic_types_map.get(cname, {"length": 0.60, "width": 0.60, "thickness": 0.010})
+                    tile_area = max(dims["length"] * dims["width"], 0.0001)
+                    net_a = round(float(grp["المساحة الصافية (م²)"].sum()), 2)
+                    gross_a = round(float(grp["المساحة مع الهدر (م²)"].sum()), 2)
+                    tiles_cnt = round_up_if_fraction(gross_a / tile_area)
+                    floor_ceramic_totals[str(cname)] = gross_a
+                    cer_summary_rows.append(
+                        {
+                            "نوع السيراميك": cname,
+                            "الأبعاد (م)": f"{dims['length']:.2f} × {dims['width']:.2f} × {dims['thickness']:.3f}",
+                            "عدد الفراغات": int(len(grp)),
+                            "المساحة الصافية (م²)": net_a,
+                            "المساحة مع الهدر (م²)": gross_a,
+                            "عدد الحبات (مقرب لأعلى)": tiles_cnt,
+                        }
+                    )
+
+                if cer_summary_rows:
+                    cer_summary_df = pd.DataFrame(cer_summary_rows)
+                    st.markdown(f"**ملخص كميات السيراميك ({floor_name}):**")
+                    render_rtl_table(cer_summary_df)
+                    st.download_button(
+                        label=f"تحميل ملخص سيراميك {floor_name} (CSV)",
+                        data=cer_summary_df.to_csv(index=False).encode("utf-8-sig"),
+                        file_name=f"ceramic_{floor_idx + 1}.csv",
+                        mime="text/csv",
+                        key=f"{pfx}_dl_ceramic_csv",
+                    )
+
+                # ج) جدول الوزرات
+                st.markdown("**ج) جدول الوزرات (اختر نوع الوزرة المدخل في المعطيات لكل فراغ):**")
+                skirting_options = list(skirting_types_map.keys()) + ["بدون وزرة"]
+                skirting_base_df = pd.DataFrame(
+                    {
+                        "نسبة الهدر (%)": [10.0] * len(rooms),
+                        "نوع الوزرة": [skirting_options[0]] * len(rooms),
+                        "المحيط (م)": [r["perimeter_m"] for r in rooms],
+                        "التصنيف": [r["cat"] for r in rooms],
+                        "رقم الفراغ": [r["display_num"] for r in rooms],
+                    }
+                )
+                edited_skirting_df = st.data_editor(
+                    skirting_base_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=["رقم الفراغ", "التصنيف", "المحيط (م)"],
+                    column_config={
+                        "نوع الوزرة": st.column_config.SelectboxColumn(
+                            "نوع الوزرة",
+                            options=skirting_options,
+                            required=True,
+                        ),
+                        "نسبة الهدر (%)": st.column_config.NumberColumn(
+                            "نسبة الهدر (%)", min_value=0.0, max_value=50.0, step=1.0, format="%.1f"
+                        ),
+                    },
+                    key=f"{pfx}_skirting_editor",
+                )
+
+                calc_sk_df = edited_skirting_df.copy()
+                calc_sk_df["المحيط (م)"] = pd.to_numeric(calc_sk_df["المحيط (م)"], errors="coerce").fillna(0.0)
+                calc_sk_df["نسبة الهدر (%)"] = pd.to_numeric(calc_sk_df["نسبة الهدر (%)"], errors="coerce").fillna(0.0)
+                calc_sk_df["الطول مع الهدر (م)"] = calc_sk_df.apply(
+                    lambda r: 0.0
+                    if str(r["نوع الوزرة"]) == "بدون وزرة"
+                    else round(float(r["المحيط (م)"]) * (1.0 + float(r["نسبة الهدر (%)"]) / 100.0), 2),
+                    axis=1,
+                )
+
+                sk_summary_rows = []
+                for sname, grp in calc_sk_df[calc_sk_df["نوع الوزرة"] != "بدون وزرة"].groupby("نوع الوزرة"):
+                    dims = skirting_types_map.get(sname, {"length": 0.60, "width": 0.10, "thickness": 0.010})
+                    net_l = round(float(grp["المحيط (م)"].sum()), 2)
+                    gross_l = round(float(grp["الطول مع الهدر (م)"].sum()), 2)
+                    sk_area = round(gross_l * dims["width"], 2)
+                    sk_pieces = round_up_if_fraction(gross_l / max(dims["length"], 0.01))
+                    floor_skirting_totals[str(sname)] = gross_l
+                    sk_summary_rows.append(
+                        {
+                            "نوع الوزرة": sname,
+                            "الأبعاد (م)": f"{dims['length']:.2f} × {dims['width']:.2f} × {dims['thickness']:.3f}",
+                            "عدد الفراغات": int(len(grp)),
+                            "الطول الصافي (م.ط)": net_l,
+                            "الطول مع الهدر (م.ط)": gross_l,
+                            "المساحة المكافئة (م²)": sk_area,
+                            "عدد الحبات (مقرب لأعلى)": sk_pieces,
+                        }
+                    )
+
+                if sk_summary_rows:
+                    sk_summary_df = pd.DataFrame(sk_summary_rows)
+                    st.markdown(f"**ملخص كميات الوزرات ({floor_name}):**")
+                    render_rtl_table(sk_summary_df)
+                    st.download_button(
+                        label=f"تحميل ملخص وزرات {floor_name} (CSV)",
+                        data=sk_summary_df.to_csv(index=False).encode("utf-8-sig"),
+                        file_name=f"skirting_{floor_idx + 1}.csv",
+                        mime="text/csv",
+                        key=f"{pfx}_dl_skirting_csv",
+                    )
+
+            # ---------------------------------------------------------
+            # 4. جدول معطيات وحساب الطوب واللياسة والدهان
+            # ---------------------------------------------------------
+            st.divider()
             ext_openings_m2 = round(total_ext_doors_m2 + total_windows_m2, 2)
             bricks_deduction_m2 = round(ext_openings_m2 + total_int_doors_m2, 2)
             internal_deduction_m2 = round(ext_openings_m2 + (total_int_doors_m2 * 2.0), 2)
@@ -1230,7 +1646,7 @@ def render_floor_tab(floor_idx: int, floor_name: str):
                 ]
             )
 
-            st.markdown("**3. جدول المعطيات (قابل للتعديل اليدوي — البند على اليمين):**")
+            st.markdown("**4. جدول معطيات الطوب واللياسة والدهان (قابل للتعديل اليدوي — البند على اليمين):**")
             edited_df = st.data_editor(
                 pd.DataFrame(dxf_rows),
                 num_rows="dynamic",
@@ -1285,11 +1701,16 @@ def render_floor_tab(floor_idx: int, floor_name: str):
                     key=f"{pfx}_dl_rounded_csv",
                 )
 
-            floor_totals = extract_floor_totals(result_df, cement_unit)
+            floor_totals = extract_floor_totals(
+                result_df,
+                cement_unit,
+                ceramic_items=floor_ceramic_totals,
+                skirting_items=floor_skirting_totals,
+            )
             st.session_state["floor_totals"][floor_name] = floor_totals
 
             st.divider()
-            st.markdown(f"**ملخص مواد ({floor_name}):**")
+            st.markdown(f"**ملخص مواد ({floor_name}) — شامل السيراميك والوزرات:**")
             floor_mat_df = totals_to_materials_df(floor_totals, cement_unit)
             render_rtl_table(floor_mat_df)
 
@@ -1340,11 +1761,15 @@ def render_project_summary_tab(proj: dict):
         "ext_paint": 0.0,
         "int_plaster_m2": 0.0,
         "ext_plaster_m2": 0.0,
+        "ceramic_items": {},
+        "skirting_items": {},
     }
 
     for fname in floors:
         ft = saved_totals.get(fname)
         if ft:
+            cer_sum = round(sum(float(v) for v in ft.get("ceramic_items", {}).values()), 2)
+            sk_sum = round(sum(float(v) for v in ft.get("skirting_items", {}).values()), 2)
             per_floor_rows.append(
                 {
                     "الدور": fname,
@@ -1356,10 +1781,16 @@ def render_project_summary_tab(proj: dict):
                     "الرمل (م³)": ft["sand"],
                     "دهان داخلي (لتر)": ft["int_paint"],
                     "دهان خارجي (لتر)": ft["ext_paint"],
+                    "أرضيات/سيراميك (م²)": cer_sum,
+                    "وزرات (م.ط)": sk_sum,
                 }
             )
-            for k in grand:
+            for k in ("bricks", "cement", "sand", "int_paint", "ext_paint", "int_plaster_m2", "ext_plaster_m2"):
                 grand[k] += float(ft.get(k, 0.0))
+            for cname, qty in ft.get("ceramic_items", {}).items():
+                grand["ceramic_items"][cname] = round(grand["ceramic_items"].get(cname, 0.0) + float(qty), 2)
+            for sname, qty in ft.get("skirting_items", {}).items():
+                grand["skirting_items"][sname] = round(grand["skirting_items"].get(sname, 0.0) + float(qty), 2)
         else:
             per_floor_rows.append(
                 {
@@ -1372,18 +1803,26 @@ def render_project_summary_tab(proj: dict):
                     "الرمل (م³)": 0.0,
                     "دهان داخلي (لتر)": 0.0,
                     "دهان خارجي (لتر)": 0.0,
+                    "أرضيات/سيراميك (م²)": 0.0,
+                    "وزرات (م.ط)": 0.0,
                 }
             )
 
     st.markdown("**1. ملخص الكميات حسب الأدوار:**")
     render_rtl_table(pd.DataFrame(per_floor_rows))
 
-    if grand["bricks"] == 0 and grand["cement"] == 0:
+    has_any_data = (
+        grand["bricks"] > 0
+        or grand["cement"] > 0
+        or bool(grand["ceramic_items"])
+        or bool(grand["skirting_items"])
+    )
+    if not has_any_data:
         st.info("لم يتم حساب أي دور بعد. انتقل إلى تبويبات الأدوار وارفع ملفات الـ DXF لتظهر الإجماليات هنا تلقائياً.")
         return
 
     st.divider()
-    st.markdown("**2. جدول المواد الإجمالي للمشروع بالكامل:**")
+    st.markdown("**2. جدول المواد الإجمالي للمشروع بالكامل (مرن حسب جميع المعطيات المدخلة):**")
     materials_df = totals_to_materials_df(grand, cement_unit)
     render_rtl_table(materials_df)
 
@@ -1514,7 +1953,6 @@ def render_workspace_page():
     with tabs[-1]:
         render_project_summary_tab(proj)
 
-    # تثبيت شريط التبويبات وتفعيل الصعود التلقائي للأعلى عند الضغط
     inject_fixed_tabs_and_scroll()
 
 
